@@ -158,12 +158,20 @@ let litellm_events = $litellm_table
 # ──────────────────────────────────────────────
 let honeypot_names = {
   "22":    "SSH"
-  "80":    "HTTP/Web (WordPress)"
-  "81":    "Archive Portal (PHP decoy)"
+  "80":    "Archive Portal (PHP decoy)"
+  "81":    "WordPress"
   "4000":  "LiteLLM Proxy"
   "2375":  "Docker Remote API"
   "11434": "Ollama"
   "27017": "MongoDB"
+  # Honeypots HTTP nommes d apres l inventaire Description x port (2026-11-28).
+  # 8888 concentre 99,5 % du trafic HTTP : c est le labyrinthe de listing.
+  "8888":  "Apache Maze (directory listing)"
+  "8080":  "Apache 401"
+  "8081":  "HTTP method example"
+  # Honeypot MCP : ecoute sur 8000 ("Init service mcp" dans les logs), mais
+  # aucun evenement d attaque n a ete capte sur ce port sur la periode analys.
+  "8000":  "MCP"
   # Nouveaux honeynets TCP (2026-11) : nom -> port canonique
   "3389":  "RDP"
   "1433":  "MSSQL"
@@ -203,9 +211,19 @@ def tcp_honeypot_of [d: string] {
 # autoritaire) puis du HostHTTPRequest si le port y figure, sinon 80.
 # Le Host envoyé par l'attaquant n'est pas fiable : il omet souvent le port
 # (80 implicite) ou indique un port qui n'est pas celui réellement écouté.
+#
+# Table Description -> port établie par recoupement (inventaire 2026-11-28) :
+# chaque handler n'apparaît que sur un seul port dans HostHTTPRequest, ce qui
+# rend la Description totalement discriminante. Attention : l'appariement
+# précédent inversait WordPress (81) et Archive Portal (80) ; le port 8888
+# (Apache Maze, 410 k événements) tombait dans le repli Host.
 def http_port_of [r] {
   let d = ($r | get -o Description | default "" | into string)
-  if ($d | str contains "Archive Portal") {
+  if ($d | str contains "Apache Directory Listing Maze") {
+    "8888"
+  } else if ($d | str contains "Archive Portal") {
+    "80"
+  } else if ($d | str contains "WordPress") {
     "81"
   } else if ($d | str contains "LiteLLM") {
     "4000"
@@ -213,8 +231,12 @@ def http_port_of [r] {
     "2375"
   } else if ($d | str contains "Ollama") {
     "11434"
-  } else if ($d | str contains "WordPress") {
-    "80"
+  } else if ($d | str contains "Apache 401") {
+    "8080"
+  } else if ($d | str contains "HTTP method example") {
+    "8081"
+  } else if ($d | str contains "MCP") {
+    "8000"
   } else {
     let hst = ($r | get -o HostHTTPRequest | default "" | into string | str trim)
     if ($hst | str contains ":") { ($hst | split row ":" | last | str trim) } else { "80" }
