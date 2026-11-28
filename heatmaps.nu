@@ -19,11 +19,13 @@ const CSV  = "json/charts/attacks.csv"            # export parquet -> csv
 const PARQ = "json/attacks_by_honeypot.parquet"
 const OUT  = "json/charts"
 
-# ── 0. Parquet -> CSV (si absent) ───────────────────────────────
-if not ($CSV | path exists) {
-  polars open $PARQ | polars into-nu | to csv | save -f $CSV
-  print $"[INFO] $CSV régénéré depuis $PARQ"
-}
+# ── 0. Parquet -> CSV (toujours régénéré) ───────────────────────
+# Le CSV n'est qu'un cache de travail : le parquet est écrit par le script
+# principal a chaque execution, donc on le relit systematiquement pour que
+# les graphs refletent les honeynets TCP recents (RDP, MongoDB, Redis...). 
+if not ($OUT | path exists) { mkdir $OUT }
+polars open $PARQ | polars into-nu | to csv | save -f $CSV
+print $"[INFO] $CSV regenere depuis $PARQ"
 
 # ── Helper : matrice cross-tab col1 × col2 limitée au top-N col1 ──
 def cross_view [col1: string, col2: string, n: int, name: string, title: string] {
@@ -66,5 +68,33 @@ xan heatmap -S 5 -N -D ($OUT + "/corr.csv")
 # ── 3. Vues cross-tab complémentaires ────────────────────────────
 cross_view SourceIp Honeypot 15 "ipxhoneypot" "HEATMAP 3 : TOP ATTAQUANTS × HONEYPOTS"
 cross_view Honeypot Port 10 "honeypotxport" "HEATMAP 4 : HONEYPOTS × PORTS"
+
+# ── 4. Honeynets TCP : phase de session × honeypot ──────────────
+# Pour les evenements TCP la colonne Method contient le Msg Beelzebub
+# (New TCP Session / New TCP attempt / TCP Session Interaction), ce qui
+# permet de visualier la profondeur d'interaction par honeynet.
+cross_view Honeypot Method 10 "hpxphase" "HEATMAP 5 : HONEYPOTS × PHASE DE SESSION"
+
+print "\n===== HEATMAP 6 : HONEYPOTS TCP × ATTAQUANTS ====="
+# Top 12 des honeynets TCP par volume d'evenements (polars : plus fiable
+# que l'expression moonblade de `xan filter` sur les chaines).
+let top_tcp = (polars open $PARQ
+  | polars filter ((polars col Protocol) == "TCP")
+  | polars group-by Honeypot
+  | polars agg [(polars col Honeypot | polars len | polars as n)]
+  | polars sort-by -r [true] n
+  | polars first 12
+  | polars into-nu
+  | get Honeypot)
+let tcp_rows = (open $CSV
+  | where {|r| ($r.Honeypot in $top_tcp) and ($r.SourceIp != "")})
+# Top 25 attaquants de ces honeynets TCP, pour une matrice lisible.
+let top_ips = ($tcp_rows | group-by SourceIp | items {|k v| {ip: $k, n: ($v | length)}}
+  | sort-by n -r | first 25 | get ip)
+$tcp_rows | where {|r| $r.SourceIp in $top_ips} | select SourceIp Honeypot
+| to csv | save -f ($OUT + "/tcpxip_filtered.csv")
+xan matrix count SourceIp Honeypot ($OUT + "/tcpxip_filtered.csv") | save -f ($OUT + "/tcpxip_matrix.csv")
+print "(xan matrix count SourceIp Honeypot) | xan heatmap -S 4 -N --gradient viridis --normalize col"
+xan heatmap -S 4 -N --gradient viridis --normalize col ($OUT + "/tcpxip_matrix.csv")
 
 print "\n✅ Terminé — les cellules ne s'affichent qu'en terminal interactif (TTY)."

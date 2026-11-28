@@ -15,12 +15,17 @@
 # ═══════════════════════════════════════════════
 # 0. Chargement des fichiers de logs
 # ═══════════════════════════════════════════════
-let filelist = ls log/beelzebub.json.*.gz | get name
+# Rotations .gz + flux live (beelzebub.json non compressé, copie de cp snapshot)
+let filelist = (ls log/beelzebub.json.*.gz | get name) | append "log/beelzebub.json"
 
 use decode_b64.nu *
+use decodemongo.nu *
 
 # ──────────────────────────────────────────────
-# 1. Extraction SSH brute + HTTP (INCHANGÉ)
+# 1. Extraction SSH brute + HTTP (colonnes inchangées + ID/Msg/Handler)
+#    IMPORTANT : projection ÉTROITE par frame avant concat — charger les
+#    26 colonnes complètes (dont HeadersMap struct) sur 31 fichiers fait
+#    exploser la RAM du plugin polars (>8 Go) et plante le process.
 # ──────────────────────────────────────────────
 let dfssh = $filelist
                   | each {print $"SSH: ($in)"
@@ -28,8 +33,9 @@ let dfssh = $filelist
                           | try { polars get event
                                   | polars unnest event
                                   | polars filter ((polars col Protocol) == 'SSH')
-                                  | polars select User Password DateTime RemoteAddr Protocol Command SourceIp }}
+                                  | polars select User Password DateTime RemoteAddr Protocol Command SourceIp ID Msg Handler Description }}
                   | reduce {|it, acc| $it | polars concat $acc }
+                  | polars unique --subset [ID Protocol Msg Handler DateTime]
                   | polars collect
 
 let dfhttp = $filelist
@@ -38,9 +44,44 @@ let dfhttp = $filelist
                            | try { polars get event
                                    | polars unnest event
                                    | polars filter ((polars col Protocol) == 'HTTP')
-                                   | polars select DateTime RemoteAddr Protocol SourceIp Headers Cookies UserAgent HostHTTPRequest Body HTTPMethod RequestURI TLSServerName Description }}
+                                   | polars select DateTime RemoteAddr Protocol SourceIp Headers Cookies UserAgent HostHTTPRequest Body HTTPMethod RequestURI TLSServerName Description ID Msg Handler }}
                    | reduce {|it, acc| $it | polars concat $acc }
+                   | polars unique --subset [ID Protocol Msg Handler DateTime]
                    | polars collect
+
+# ──────────────────────────────────────────────
+# 1a. Extraction TCP + TELNET (nouveaux honeynets 2026-11)
+#     TCP = RDP/MSSQL/SMB/VNC/Redis/Memcached/MQTT/MySQL/PostgreSQL/LDAP/MongoDB.
+#     Un evenement TCP = une phase de session (New TCP Session, Interaction,
+#     End TCP Session) ; le meme ID porte 2-3 phases -> clé composite
+#     ID+Protocol+Msg+Handler+DateTime pour la dédup, et sessions = n-unique ID.
+#     CommandRaw absent des vieux fichiers -> colonne vide comblée.
+# ──────────────────────────────────────────────
+def load-tcp [path: string] {
+  let base = (polars open $path -t ndjson --infer-schema 5000
+    | try { polars get event | polars unnest event | polars filter ((polars col Protocol) == 'TCP') })
+  let cols: list<string> = ($base | polars columns)
+  let b2 = (if ("CommandRaw" in $cols) { $base } else { $base | polars with-column [(polars lit "" | polars as CommandRaw)] })
+  $b2 | polars select [DateTime SourceIp Protocol ID Msg Handler Description Command CommandRaw CommandOutput Status User Password]
+}
+
+let dftcp = ($filelist
+  | each { load-tcp $in }
+  | reduce {|it, acc| $it | polars concat $acc }
+  # Dédup sur TOUTES les colonnes : un événement TCP = une phase ; des
+  # interactions identiques mais légitimes (mêmes ID/payload, horodatages
+  # différents) sont conservées car DateTime diffère.
+  | polars unique --subset [DateTime SourceIp Protocol ID Msg Handler Description Command CommandRaw CommandOutput Status User Password]
+  | polars collect)
+
+let dftel = ($filelist
+  | each { polars open $in -t ndjson --infer-schema 5000
+          | try { polars get event | polars unnest event
+                  | polars filter ((polars col Protocol) == 'TELNET')
+                  | polars select [DateTime SourceIp Protocol ID Msg Handler Description User Password Command Status] }}
+  | reduce {|it, acc| $it | polars concat $acc }
+  | polars unique --subset [ID Protocol Msg Handler DateTime]
+  | polars collect)
 
 # ──────────────────────────────────────────────
 # 1b. Analyse Honeypot LiteLLM — port 4000
@@ -123,6 +164,39 @@ let honeypot_names = {
   "2375":  "Docker Remote API"
   "11434": "Ollama"
   "27017": "MongoDB"
+  # Nouveaux honeynets TCP (2026-11) : nom -> port canonique
+  "3389":  "RDP"
+  "1433":  "MSSQL"
+  "445":   "SMB"
+  "5900":  "VNC"
+  "6379":  "Redis"
+  "11211": "Memcached"
+  "1883":  "MQTT"
+  "3306":  "MySQL"
+  "5432":  "PostgreSQL"
+  "389":   "LDAP"
+  "23":    "TELNET"
+}
+
+# Nom du honeynet TCP déduit du champ Description (= nom du handler Beelzebub,
+# autoritaire). Table exacte issue de l'inventaire du 2026-11-28.
+# NB : SourcePort est le port éphémère de l'attaquant, PAS le port écouté.
+def tcp_honeypot_of [d: string] {
+  const map = {
+    "Windows Remote Desktop Service":                                  ["RDP", "3389"]
+    "Microsoft SQL Server 2019":                                       ["MSSQL", "1433"]
+    "Windows SMB File Server":                                         ["SMB", "445"]
+    "VNC Server (RFB Protocol) with VNC Authentication credential capture": ["VNC", "5900"]
+    "Redis 7.0.12":                                                    ["Redis", "6379"]
+    "Memcached 1.6.17":                                                ["Memcached", "11211"]
+    "MQTT Broker":                                                     ["MQTT", "1883"]
+    "Mysql 8.0.29":                                                    ["MySQL", "3306"]
+    "PostgreSQL 15.3":                                                 ["PostgreSQL", "5432"]
+    "Active Directory LDAP Domain Controller":                         ["LDAP", "389"]
+    "MongoDB 4.4.0":                                                   ["MongoDB", "27017"]
+  }
+  let hit = ($map | get -o $d)
+  if ($hit | is-empty) { [$d, "0"] } else { $hit }
 }
 
 # Port d'écoute déduit du champ Description (handler Beelzebub qui a répondu,
@@ -156,6 +230,15 @@ let honeypot_stats = (
       })
   # + événements SSH
   | append ($dfssh | polars into-nu | each { |r| { Honeypot: "SSH", Port: "22", SourceIp: $r.SourceIp, DateTime: $r.DateTime } })
+  # + événements TELNET
+  | append ($dftel | polars into-nu | each { |r| { Honeypot: "TELNET", Port: "23", SourceIp: $r.SourceIp, DateTime: $r.DateTime } })
+  # + événements TCP (le comptage par honeynet détaillé est en section 1e ;
+  #   ici on garde la même maille "événement" que SSH/HTTP).
+  #   On saute les "End TCP Session" : Description et SourceIp y sont vides.
+  | append ($dftcp | polars filter (((polars col Description) != "") and ((polars col SourceIp) != ""))
+    | polars into-nu | each { |r|
+        let hp = (tcp_honeypot_of ($r | get -o Description | default "" | into string))
+        { Honeypot: $hp.0, Port: $hp.1, SourceIp: $r.SourceIp, DateTime: $r.DateTime } })
   | group-by {|r| $"($r.Honeypot)::($r.Port)" }
   | items { |key, rows|
       let parts = ($key | split row '::')
@@ -170,6 +253,81 @@ let honeypot_stats = (
         UniqueIPs: ($rows | get SourceIp | uniq | length) }
     }
   | sort-by -r Events)
+
+# ──────────────────────────────────────────────
+# 1e. Statistiques TCP approfondies (sessions, phases, MongoDB)
+#     Un ID = une session ; Msg = phase (New TCP Session / Interaction /
+#     End TCP Session). Tout est agrégé côté polars : on ne rapatrie que
+#     les petits tableaux résultat en Nushell (jamais la frame entière).
+# ──────────────────────────────────────────────
+
+# Par honeynet : événements, sessions uniques, IP uniques, phases observées
+# On exclut les événements "End TCP Session" (Description vide, pas d'IP) :
+# ils ne sont rattachables à un honeynet que par jointure, et fausseraient
+# le regroupement par Description.
+let tcp_stats = ($dftcp
+  | polars filter ((polars col Description) != "")
+  | polars group-by [Description]
+  | polars agg [
+      (polars col ID | polars count | polars as Events)
+      (polars col ID | polars n-unique | polars as Sessions)
+      (polars col SourceIp | polars n-unique | polars as UniqueIPs)
+      (polars col Msg | polars n-unique | polars as Phases)
+      (polars col DateTime | polars min | polars as FirstSeen)
+      (polars col DateTime | polars max | polars as LastSeen)
+    ]
+  | polars sort-by -r [true] Events
+  | polars into-nu
+  | each { |r|
+      let hp = (tcp_honeypot_of ($r.Description | default "" | into string))
+      { Honeypot: $hp.0, Port: $hp.1, Protocol: "TCP"
+        Events: $r.Events, Sessions: $r.Sessions, UniqueIPs: $r.UniqueIPs, Phases: $r.Phases
+        FirstSeen: $r.FirstSeen, LastSeen: $r.LastSeen } })
+
+# Phases de session rencontrées (vue globale, sert à valider le schéma)
+let tcp_phases = ($dftcp
+  | polars group-by Msg
+  | polars agg [(polars col Msg | polars count | polars as count)]
+  | polars sort-by -r [true] count
+  | polars into-nu)
+
+# Meilleures IP attaquantes toutes honeynets TCP confondus
+# ("End TCP Session" a une SourceIp vide : exclu du comptage)
+let tcp_attackers = ($dftcp
+  | polars filter ((polars col SourceIp) != "")
+  | polars get SourceIp
+  | polars value-counts
+  | polars sort-by -r [true] count
+  | polars first 15
+  | polars into-nu)
+
+# Commandes/payloads TCP les plus vus (hors phases vides)
+let tcp_payloads = ($dftcp
+  | polars filter ((polars col Command) != "")
+  | polars get Command
+  | polars value-counts
+  | polars sort-by -r [true] count
+  | polars first 20
+  | polars into-nu)
+
+# MongoDB : décodage du wire-protocol (CommandRaw) sur le sous-ensemble filtré
+# uniquement — decodemongo est du Nushell pur, donc on limite à la frame Mongo.
+let mongo_events = ($dftcp
+  | polars filter ((polars col Description) == "MongoDB 4.4.0")
+  | polars select [DateTime SourceIp ID Msg Command CommandRaw CommandOutput]
+  | polars into-nu)
+
+let mongo_decoded = ($mongo_events
+  | each { |r|
+      let raw = ($r.CommandRaw | default "" | into string)
+      if ($raw | is-empty) {
+        null
+      } else {
+        (decode-command $raw) | merge { SourceIp: $r.SourceIp, DateTime: $r.DateTime, ID: $r.ID }
+      } }
+  | where { $in != null })
+
+let mongo_attacks = ($mongo_decoded | where is_attack)
 
 # ═══════════════════════════════════════════════
 # 1d. Export PARQUET — événements d'attaque par honeypot
@@ -199,6 +357,24 @@ let attacks_by_honeypot = (
         { DateTime: $r.DateTime, SourceIp: $r.SourceIp, Protocol: "HTTP", Honeypot: $hp, Port: $port,
           Username: "", Password: "", Method: $r.HTTPMethod, URI: $r.RequestURI, Command: "",
           DownloadUri: (extract_dl_uri $r.Body) }
+      })
+  # Événements TELNET
+  | append ($dftel | polars into-nu | each { |r| {
+      DateTime: $r.DateTime, SourceIp: $r.SourceIp, Protocol: "TELNET", Honeypot: "TELNET", Port: "23",
+      Username: ($r.User | default "" | into string), Password: ($r.Password | default "" | into string),
+      Method: "", URI: "", Command: ($r.Command | default "" | into string),
+      DownloadUri: (extract_dl_uri ($r.Command | default "" | into string))
+    }})
+  # Événements TCP : honeypot via Description ; pas de download URI (binaire)
+  # ("End TCP Session" : Description/SourceIp vides -> rattaché à la session,
+  #  on ne l'exporte pas comme événement d'attaque autonome)
+  | append ($dftcp | polars filter (((polars col Description) != "") and ((polars col SourceIp) != ""))
+    | polars into-nu | each { |r|
+        let hp = (tcp_honeypot_of ($r | get -o Description | default "" | into string))
+        { DateTime: $r.DateTime, SourceIp: $r.SourceIp, Protocol: "TCP", Honeypot: $hp.0, Port: $hp.1,
+          Username: ($r.User | default "" | into string), Password: ($r.Password | default "" | into string),
+          Method: ($r.Msg | default "" | into string), URI: "",
+          Command: ($r.Command | default "" | into string), DownloadUri: "" }
       })
   | polars into-df
 )
@@ -518,6 +694,51 @@ let first_seen = ($dfssh
   | polars into-nu)
 
 # ═══════════════════════════════════════════════
+# 19. Profil attaquant multi-protocole (SSH + HTTP + TCP + TELNET)
+#     Agrégation polars par SourceIp sur chaque frame, jointure en Nushell
+#     uniquement sur les petites tables de comptage (jamais les frames).
+#     Un IP qui touche à la fois SSH et les honeynets TCP est un opérateur
+#     actif (recon ciblée), pas un scanner opportuniste.
+# ═══════════════════════════════════════════════
+let ip_counts_ssh   = ($dfssh  | polars get SourceIp | polars value-counts | polars into-nu)
+let ip_counts_http  = ($dfhttp | polars get SourceIp | polars value-counts | polars into-nu)
+let ip_counts_tcp   = ($dftcp  | polars filter ((polars col SourceIp) != "") | polars get SourceIp | polars value-counts | polars into-nu)
+let ip_counts_tel   = ($dftel  | polars get SourceIp | polars value-counts | polars into-nu)
+
+# IP vus sur les honeynets TCP (RDP/MSSQL/SMB/... = cibles spécialisées)
+let tcp_ip_set = ($ip_counts_tcp | get SourceIp | str trim)
+
+let multi_protocol_attackers = ($ip_counts_tcp
+  | each { |r|
+      let ip = ($r.SourceIp | into string | str trim)
+      let s = ($ip_counts_ssh | where SourceIp == $ip | get count? | first)
+      let h = ($ip_counts_http | where SourceIp == $ip | get count? | first)
+      let t = ($ip_counts_tel | where SourceIp == $ip | get count? | first)
+      let nproto = ([$s $h $r.count $t] | where { $in != null } | length)
+      { SourceIp: $ip
+        tcp_events: $r.count
+        ssh_events: ($s | default 0)
+        http_events: ($h | default 0)
+        telnet_events: ($t | default 0)
+        protocols: $nproto
+        risk_level: (if $nproto >= 3 { "CRITICAL — multi-protocole" }
+                      else if $nproto == 2 { "HIGH — 2 protocoles" }
+                      else { "MEDIUM — honeynets TCPonly" }) }
+    }
+  | sort-by -r protocols tcp_events)
+
+# Honeynets TCP touchés par IP (signature de l'outil : scanner vs opérateur)
+let tcp_ip_honeynets = ($dftcp
+  | polars filter (((polars col SourceIp) != "") and ((polars col Description) != ""))
+  | polars select [SourceIp Description]
+  | polars unique
+  | polars group-by SourceIp
+  | polars agg [(polars col Description | polars n-unique | polars as honeynets_touches)]
+  | polars sort-by -r [true] honeynets_touches
+  | polars first 20
+  | polars into-nu)
+
+# ═══════════════════════════════════════════════
 # 18. Export JSON structuré pour SOC/SIEM
 # ═══════════════════════════════════════════════
 mkdir json/
@@ -527,9 +748,15 @@ let soc_export = {
   summary: {
     ssh_events: ($dfssh | polars into-nu | length)
     http_events: ($dfhttp | polars into-nu | length)
+    tcp_events: ($dftcp | polars into-nu | length)
+    telnet_events: ($dftel | polars into-nu | length)
     litellm_events: ($litellm_events | length)
     litellm_unique_ips: ($litellm_attackers | length)
     honeypot_by_type: ($honeypot_stats)
+    tcp_by_honeypot: ($tcp_stats)
+    tcp_phases: ($tcp_phases)
+    mongo_wire_decoded: ($mongo_decoded | length)
+    mongo_wire_anomalies: ($mongo_attacks | length)
     confirmed_compromised_ips: ($confirmed_compromised | length)
     multi_channel_attackers: ($multi_channel_attackers | length)
     dns_anomalies_count: ($dns_anomalies | length)
@@ -540,6 +767,14 @@ let soc_export = {
   top_attackers_score: ($attack_scores_v2 | first 10)
   confirmed_compromised: ($confirmed_compromised | first 20)
   multi_channel_attackers: ($multi_channel_attackers | first 10)
+  tcp_honeypot: {
+    by_honeypot: ($tcp_stats)
+    phases: ($tcp_phases)
+    top_attackers: ($tcp_attackers | first 20)
+    payloads: ($tcp_payloads)
+    mongo_wire: ($mongo_attacks | first 30)
+    multi_protocol_attackers: ($multi_protocol_attackers | first 20)
+  }
   litellm_honeypot: {
     events: ($litellm_events | first 50)
     by_endpoint: ($litellm_by_endpoint)
@@ -579,10 +814,39 @@ let http_count = ($dfhttp | polars into-nu | length)
 print $"SSH events: ($ssh_count)"
 print $"HTTP events: ($http_count)"
 print $"LiteLLM honeypot (port 4000): ($litellm_count) events\n"
+print $"TCP events: ($dftcp | polars into-nu | length)"
+print $"TELNET events: ($dftel | polars into-nu | length)"
 
 print "\n--- 🏷️  STAT PAR TYPE D'HONEYPOT (HTTP ventilé par port) ---"
 print $"  ($honeypot_stats | length) types"
 print ($honeypot_stats | select Honeypot Protocol Port Events UniqueIPs)
+
+print "\n--- 🛰️  HONEYNETS TCP : sessions et phases ---"
+print ($tcp_stats | select Honeypot Port Events Sessions UniqueIPs Phases FirstSeen LastSeen)
+print "  phases:"
+print ($tcp_phases | rename -c { Msg: "phase" })
+
+print "\n--- 🧲 Top IP sur honeynets TCP ---"
+print ($tcp_attackers | first 10)
+
+print "\n--- 📦 Payloads TCP les plus fréquents ---"
+print ($tcp_payloads | first 10)
+
+print "\n--- 🍃 MongoDB wire-protocol (décodage CommandRaw) ---"
+let mongo_dec = ($mongo_decoded | length)
+print $"  ($mongo_dec) trames capturées sur le honeypot MongoDB"
+print "  nature réelle du trafic reçu sur 27017:"
+print ($mongo_decoded | group-by kind | items {|k v| { kind: $k, n: ($v | length) } } | sort-by n -r)
+let mongo_real = ($mongo_decoded | where valid_op)
+let mongo_anom = ($mongo_decoded | where is_attack | length)
+print $"  en-têtes Mongo valides: ($mongo_real | length) | anomalies de taille annoncée: ($mongo_anom)"
+print ($mongo_decoded | first 10 | select kind claimed actual is_attack SourceIp)
+
+print "\n--- 🕸️  Attaquants multi-protocole (TCP + SSH/HTTP/TELNET) ---"
+print $"  ($multi_protocol_attackers | length) IP vus sur les honeynets TCP"
+print ($multi_protocol_attackers | first 15)
+print "  honeynets touchés par IP:"
+print $tcp_ip_honeynets
 
 print "--- TOP 10 IPs attaquants (SSH) ---"
 print ($dfssh
