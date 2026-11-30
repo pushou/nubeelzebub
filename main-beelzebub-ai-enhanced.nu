@@ -378,23 +378,53 @@ def extract_dl_uri [s: string] {
 
 let attacks_parquet_path = "json/attacks_by_honeypot.parquet"
 
-let attacks_by_honeypot = (
-  # Événements SSH : commande + éventuelle URI de téléchargement
+# Table (port -> nom affiché) pour joindre HTTP ; "HTTP/Web" si inconnu.
+let hp_port_names = ($honeypot_names | items {|k,v| {Port: $k, Name: $v}} | polars into-df | polars into-lazy)
+
+# Événements HTTP : traités ENTIÈREMENT en polars (jamais into-nu des 5 M lignes).
+# Honeypot/Port déduits de la Description (inventaire 2026-11-28, comme honeypot_stats),
+# DownloadUri = première URL http(s) du Body (regex, "" si absente).
+let attacks_http_df = ($dfhttp
+  | polars with-column [
+      (polars when (($dfhttp | polars col Description) | polars contains "Apache Directory Listing Maze") (polars lit "8888")
+        | polars when (($dfhttp | polars col Description) | polars contains "Archive Portal") (polars lit "80")
+        | polars when (($dfhttp | polars col Description) | polars contains "WordPress") (polars lit "81")
+        | polars when (($dfhttp | polars col Description) | polars contains "LiteLLM") (polars lit "4000")
+        | polars when (($dfhttp | polars col Description) | polars contains "Docker") (polars lit "2375")
+        | polars when (($dfhttp | polars col Description) | polars contains "Ollama") (polars lit "11434")
+        | polars when (($dfhttp | polars col Description) | polars contains "Apache 401") (polars lit "8080")
+        | polars when (($dfhttp | polars col Description) | polars contains "HTTP method example") (polars lit "8081")
+        | polars when (($dfhttp | polars col Description) | polars contains "MCP") (polars lit "8000")
+        | polars otherwise (polars lit "80") | polars as Port)
+    ]
+  | polars with-column [
+      (polars lit "HTTP" | polars as Protocol)
+      (polars lit "" | polars as Username)
+      (polars lit "" | polars as Password)
+      (polars lit "" | polars as Command)
+      (polars when (($dfhttp | polars col Body) | polars contains "https?://")
+         ($dfhttp | polars col Body | polars str-replace-all --pattern '.*?(https?://[^\s\"<>+)\]&]+).*' --replace "\$1")
+         | polars otherwise (polars lit "") | polars as DownloadUri)
+    ]
+  | polars with-column [
+      (polars col HTTPMethod | polars as Method)
+      (polars col RequestURI | polars as URI)
+    ]
+  | polars into-lazy
+  | polars join $hp_port_names Port Port --left
+  | polars with-column [
+      (polars col Name | polars fill-null (polars lit "HTTP/Web") | polars as Honeypot)
+    ]
+  | polars select [DateTime SourceIp Protocol Honeypot Port Username Password Method URI Command DownloadUri]
+  | polars collect)
+
+# Petits protocoles (SSH/TELNET/TCP) : frames minuscules, agrégation en Nushell.
+let attacks_small = (
   ($dfssh | polars into-nu | each { |r| {
       DateTime: $r.DateTime, SourceIp: $r.SourceIp, Protocol: "SSH", Honeypot: "SSH", Port: "22",
       Username: $r.User, Password: $r.Password, Method: "", URI: "", Command: $r.Command,
       DownloadUri: (extract_dl_uri $r.Command)
     }})
-  # Événements HTTP : honeypot déduit du port + URI/Body
-  | append ($dfhttp | polars into-nu | each { |r|
-        let port = (http_port_of $r)
-        let known = ($honeypot_names | get -o $port)
-        let hp = (if ($known | is-empty) { "HTTP/Web" } else { $known })
-        { DateTime: $r.DateTime, SourceIp: $r.SourceIp, Protocol: "HTTP", Honeypot: $hp, Port: $port,
-          Username: "", Password: "", Method: $r.HTTPMethod, URI: $r.RequestURI, Command: "",
-          DownloadUri: (extract_dl_uri $r.Body) }
-      })
-  # Événements TELNET
   | append ($dftel | polars into-nu | each { |r| {
       DateTime: $r.DateTime, SourceIp: $r.SourceIp, Protocol: "TELNET", Honeypot: "TELNET", Port: "23",
       Username: ($r.User | default "" | into string), Password: ($r.Password | default "" | into string),
@@ -414,6 +444,8 @@ let attacks_by_honeypot = (
       })
   | polars into-df
 )
+
+let attacks_by_honeypot = ($attacks_http_df | polars concat $attacks_small)
 
 $attacks_by_honeypot | polars save --type parquet $attacks_parquet_path
 
