@@ -22,66 +22,63 @@ use decode_b64.nu *
 use decodemongo.nu *
 
 # ──────────────────────────────────────────────
-# 1. Extraction SSH brute + HTTP (colonnes inchangées + ID/Msg/Handler)
-#    IMPORTANT : projection ÉTROITE par frame avant concat — charger les
-#    26 colonnes complètes (dont HeadersMap struct) sur 31 fichiers fait
-#    exploser la RAM du plugin polars (>8 Go) et plante le process.
+# 1. Chargement UNIQUE de tous les protocoles.
+#    Le gros fichier beelzebub.json (2 Go) est dominé à ~99,9 % par HTTP ;
+#    l'ancien loader le relisait 4 × (une passe SSH, une HTTP, une TCP, une
+#    TELNET) = ~28 min de balayage inutile. On lit chaque fichier UNE fois,
+#    on split par protocole en mémoire (les frames non-HTTP sont minuscules),
+#    puis dédup. Projections étroites par frame conservées : la RAM ne sur-
+#    passe pas ce qu'une seule frame HTTP matérialise déjà.
 # ──────────────────────────────────────────────
-let dfssh = $filelist
-                  | each {print $"SSH: ($in)"
-                          ; polars open $in -t ndjson --infer-schema 5000
-                          | try { polars get event
-                                  | polars unnest event
-                                  | polars filter ((polars col Protocol) == 'SSH')
-                                  | polars select User Password DateTime RemoteAddr Protocol Command SourceIp ID Msg Handler Description }}
-                  | reduce {|it, acc| $it | polars concat $acc }
-                  | polars unique --subset [ID Protocol Msg Handler DateTime]
-                  | polars collect
+# Colonnes union réunissant les projections de chaque protocole.
+let colssh  = [User Password DateTime RemoteAddr Protocol Command SourceIp ID Msg Handler Description]
+let colhttp = [DateTime RemoteAddr Protocol SourceIp Headers Cookies UserAgent HostHTTPRequest Body HTTPMethod RequestURI TLSServerName Description ID Msg Handler]
+let coltcp  = [DateTime SourceIp Protocol ID Msg Handler Description Command CommandRaw CommandOutput Status User Password]
+let coltell = [DateTime SourceIp Protocol ID Msg Handler Description User Password Command Status]
+let union = ($colssh | uniq | append ($colhttp | uniq) | append ($coltcp | uniq) | append ($coltell | uniq) | uniq)
 
-let dfhttp = $filelist
-                   | each {print $"HTTP: ($in)"
-                           ; polars open $in -t ndjson --infer-schema 5000
-                           | try { polars get event
-                                   | polars unnest event
-                                   | polars filter ((polars col Protocol) == 'HTTP')
-                                   | polars select DateTime RemoteAddr Protocol SourceIp Headers Cookies UserAgent HostHTTPRequest Body HTTPMethod RequestURI TLSServerName Description ID Msg Handler }}
-                   | reduce {|it, acc| $it | polars concat $acc }
-                   | polars unique --subset [ID Protocol Msg Handler DateTime]
-                   | polars collect
-
-# ──────────────────────────────────────────────
-# 1a. Extraction TCP + TELNET (nouveaux honeynets 2026-11)
-#     TCP = RDP/MSSQL/SMB/VNC/Redis/Memcached/MQTT/MySQL/PostgreSQL/LDAP/MongoDB.
-#     Un evenement TCP = une phase de session (New TCP Session, Interaction,
-#     End TCP Session) ; le meme ID porte 2-3 phases -> clé composite
-#     ID+Protocol+Msg+Handler+DateTime pour la dédup, et sessions = n-unique ID.
-#     CommandRaw absent des vieux fichiers -> colonne vide comblée.
-# ──────────────────────────────────────────────
-def load-tcp [path: string] {
+# Lit un fichier UNE fois → 4 frames protocole (en mémoire).
+def load-all [path: string] {
   let base = (polars open $path -t ndjson --infer-schema 5000
-    | try { polars get event | polars unnest event | polars filter ((polars col Protocol) == 'TCP') })
+    | try { polars get event | polars unnest event })
   let cols: list<string> = ($base | polars columns)
-  let b2 = (if ("CommandRaw" in $cols) { $base } else { $base | polars with-column [(polars lit "" | polars as CommandRaw)] })
-  $b2 | polars select [DateTime SourceIp Protocol ID Msg Handler Description Command CommandRaw CommandOutput Status User Password]
+  # CommandRaw absent des vieux fichiers -> colonne vide comblée.
+  let b = (if ("CommandRaw" in $cols) { $base | polars select $union }
+           else { $base | polars with-column [(polars lit "" | polars as CommandRaw)] | polars select $union })
+  let all = ($b | polars collect)
+  { ssh:  ($all | polars filter ((polars col Protocol) == 'SSH')    | polars select $colssh)
+    http: ($all | polars filter ((polars col Protocol) == 'HTTP')   | polars select $colhttp)
+    tcp:  ($all | polars filter ((polars col Protocol) == 'TCP')    | polars select $coltcp)
+    tel:  ($all | polars filter ((polars col Protocol) == 'TELNET') | polars select $coltell) }
 }
 
-let dftcp = ($filelist
-  | each { load-tcp $in }
-  | reduce {|it, acc| $it | polars concat $acc }
-  # Dédup sur TOUTES les colonnes : un événement TCP = une phase ; des
-  # interactions identiques mais légitimes (mêmes ID/payload, horodatages
-  # différents) sont conservées car DateTime diffère.
+let all = ($filelist | each {|p| print $"load: ($p)"; load-all $p} | reduce {|it, acc|
+  { ssh:  ($it.ssh  | polars concat $acc.ssh)
+    http: ($it.http | polars concat $acc.http)
+    tcp:  ($it.tcp  | polars concat $acc.tcp)
+    tel:  ($it.tel  | polars concat $acc.tel) } })
+
+let dfssh = ($all.ssh
+  | polars unique --subset [ID Protocol Msg Handler DateTime]
+  | polars collect)
+
+let dfhttp = ($all.http
+  | polars unique --subset [ID Protocol Msg Handler DateTime]
+  | polars collect)
+
+# Dédup TCP sur TOUTES les colonnes : un événement TCP = une phase ; des
+# interactions identiques mais légitimes (mêmes ID/payload, horodatages
+# différents) sont conservées car DateTime diffère.
+let dftcp = ($all.tcp
   | polars unique --subset [DateTime SourceIp Protocol ID Msg Handler Description Command CommandRaw CommandOutput Status User Password]
   | polars collect)
 
-let dftel = ($filelist
-  | each { polars open $in -t ndjson --infer-schema 5000
-          | try { polars get event | polars unnest event
-                  | polars filter ((polars col Protocol) == 'TELNET')
-                  | polars select [DateTime SourceIp Protocol ID Msg Handler Description User Password Command Status] }}
-  | reduce {|it, acc| $it | polars concat $acc }
+let dftel = ($all.tel
   | polars unique --subset [ID Protocol Msg Handler DateTime]
   | polars collect)
+
+let all = null  # libérer le record union temporaire
+print "[ckpt] chargement terminé (load-all)"
 
 # ──────────────────────────────────────────────
 # 1b. Analyse Honeypot LiteLLM — port 4000
@@ -99,6 +96,7 @@ let litellm_table = ($dfhttp
   | polars into-nu)
 
 let litellm_count = ($litellm_table | length)
+print $"[ckpt] litellm_count=($litellm_count)"
 
 # Classification par endpoint (polars)
 let litellm_by_endpoint = if $litellm_count > 0 {
@@ -243,38 +241,54 @@ def http_port_of [r] {
   }
 }
 
-let honeypot_stats = (
-  # Événements HTTP → port d'écoute via http_port_of (Description/Host)
-  ($dfhttp | polars into-nu
-    | each { |r|
-        let port = (http_port_of $r)
-        { Honeypot: "HTTP", Port: $port, SourceIp: $r.SourceIp, DateTime: $r.DateTime }
-      })
-  # + événements SSH
-  | append ($dfssh | polars into-nu | each { |r| { Honeypot: "SSH", Port: "22", SourceIp: $r.SourceIp, DateTime: $r.DateTime } })
-  # + événements TELNET
+print "[ckpt] début honeypot_stats"
+# ── HTTP : agrégation DIRECTE en polars, jamais de into-nu des 5 M lignes.
+# Port d'écoute par branche de Description (les 8 descriptions observées sont
+# toutes couvertes, donc le repli Host est inerte → "80").
+let http_agg = ($dfhttp
+  | polars with-column [
+      (polars when (($dfhttp | polars col Description) | polars contains "Apache Directory Listing Maze") (polars lit "8888")
+        | polars when (($dfhttp | polars col Description) | polars contains "Archive Portal") (polars lit "80")
+        | polars when (($dfhttp | polars col Description) | polars contains "WordPress") (polars lit "81")
+        | polars when (($dfhttp | polars col Description) | polars contains "LiteLLM") (polars lit "4000")
+        | polars when (($dfhttp | polars col Description) | polars contains "Docker") (polars lit "2375")
+        | polars when (($dfhttp | polars col Description) | polars contains "Ollama") (polars lit "11434")
+        | polars when (($dfhttp | polars col Description) | polars contains "Apache 401") (polars lit "8080")
+        | polars when (($dfhttp | polars col Description) | polars contains "HTTP method example") (polars lit "8081")
+        | polars when (($dfhttp | polars col Description) | polars contains "MCP") (polars lit "8000")
+        | polars otherwise (polars lit "80") | polars as Port)
+    ]
+  | polars select [Port SourceIp]
+  | polars group-by [Port]
+  | polars agg [
+      (polars col SourceIp | polars count | polars as Events)
+      (polars col SourceIp | polars n-unique | polars as UniqueIPs)
+    ]
+  | polars collect | polars into-nu
+  | each {|r| { Honeypot: "HTTP" Protocol: "HTTP" Port: $r.Port Events: $r.Events UniqueIPs: $r.UniqueIPs } })
+
+# Petits protocoles (SSH/TELNET/TCP) : agrégation reprise en Nushell (frames
+# minuscules à côté du volume HTTP).
+let small_hp = (
+  ($dfssh | polars into-nu | each { |r| { Honeypot: "SSH", Port: "22", SourceIp: $r.SourceIp, DateTime: $r.DateTime } })
   | append ($dftel | polars into-nu | each { |r| { Honeypot: "TELNET", Port: "23", SourceIp: $r.SourceIp, DateTime: $r.DateTime } })
-  # + événements TCP (le comptage par honeynet détaillé est en section 1e ;
-  #   ici on garde la même maille "événement" que SSH/HTTP).
-  #   On saute les "End TCP Session" : Description et SourceIp y sont vides.
   | append ($dftcp | polars filter (((polars col Description) != "") and ((polars col SourceIp) != ""))
-    | polars into-nu | each { |r|
-        let hp = (tcp_honeypot_of ($r | get -o Description | default "" | into string))
-        { Honeypot: $hp.0, Port: $hp.1, SourceIp: $r.SourceIp, DateTime: $r.DateTime } })
+      | polars into-nu | each { |r|
+          let hp = (tcp_honeypot_of ($r | get -o Description | default "" | into string))
+          { Honeypot: $hp.0, Port: $hp.1, SourceIp: $r.SourceIp, DateTime: $r.DateTime } })
   | group-by {|r| $"($r.Honeypot)::($r.Port)" }
   | items { |key, rows|
       let parts = ($key | split row '::')
-      let proto = ($parts | get 0)
-      let port = ($parts | get 1)
-      let known = ($honeypot_names | get -o $port)
-      let name = (if ($known | is-empty) { "HTTP/Web" } else { $known })
-      { Honeypot: $name
-        Protocol: $proto
-        Port: $port
-        Events: ($rows | length)
-        UniqueIPs: ($rows | get SourceIp | uniq | length) }
-    }
-  | sort-by -r Events)
+      { Honeypot: ($parts | get 0) Protocol: ($parts | get 0) Port: ($parts | get 1)
+        Events: ($rows | length) UniqueIPs: ($rows | get SourceIp | uniq | length) } })
+
+# Fusion : nommage canonique par port, tri décroissant.
+let honeypot_stats = ($http_agg | append $small_hp | each { |r|
+    let known = ($honeypot_names | get -o $r.Port)
+    let name = (if ($known | is-empty) { "HTTP/Web" } else { $known })
+    { Honeypot: $name Protocol: $r.Protocol Port: $r.Port Events: $r.Events UniqueIPs: $r.UniqueIPs } })
+  | sort-by -r Events
+print "[ckpt] fin honeypot_stats"
 
 # ──────────────────────────────────────────────
 # 1e. Statistiques TCP approfondies (sessions, phases, MongoDB)
@@ -668,8 +682,8 @@ let decoded = ($b64_data
 # ──────────────────────────────────────────────
 # 10. HTTP-only attackers (INCHANGÉ)
 # ──────────────────────────────────────────────
-let ssh_ips = ($dfssh | polars into-nu | get SourceIp | uniq | str trim)
-let http_ips = ($dfhttp | polars into-nu | get SourceIp | uniq | str trim)
+let ssh_ips = ($dfssh | polars get SourceIp | polars unique | polars collect | polars into-nu | get SourceIp | str trim)
+let http_ips = ($dfhttp | polars get SourceIp | polars unique | polars collect | polars into-nu | get SourceIp | str trim)
 let http_only_ips = ($http_ips | each { |ip| if ($ssh_ips | any { |s| $s == $ip }) { null } else { $ip } })
 
 # ═══════════════════════════════════════════════
@@ -768,10 +782,10 @@ mkdir json/
 let soc_export = {
   timestamp: (date now | format date "%Y-%m-%dT%H:%M:%S%z")
   summary: {
-    ssh_events: ($dfssh | polars into-nu | length)
-    http_events: ($dfhttp | polars into-nu | length)
-    tcp_events: ($dftcp | polars into-nu | length)
-    telnet_events: ($dftel | polars into-nu | length)
+    ssh_events: ($dfssh | polars shape | polars into-nu | get rows | first)
+    http_events: ($dfhttp | polars shape | polars into-nu | get rows | first)
+    tcp_events: ($dftcp | polars shape | polars into-nu | get rows | first)
+    telnet_events: ($dftel | polars shape | polars into-nu | get rows | first)
     litellm_events: ($litellm_events | length)
     litellm_unique_ips: ($litellm_attackers | length)
     honeypot_by_type: ($honeypot_stats)
@@ -831,13 +845,13 @@ print "\n═══════════════════════�
 print "  ANALYSE CYBER — BEELZEBUB HONEYPOT (ENHANCED)"
 print "═══════════════════════════════════════════════\n"
 
-let ssh_count = ($dfssh | polars into-nu | length)
-let http_count = ($dfhttp | polars into-nu | length)
+let ssh_count = ($dfssh | polars shape | polars into-nu | get rows | first)
+let http_count = ($dfhttp | polars shape | polars into-nu | get rows | first)
 print $"SSH events: ($ssh_count)"
 print $"HTTP events: ($http_count)"
 print $"LiteLLM honeypot (port 4000): ($litellm_count) events\n"
-print $"TCP events: ($dftcp | polars into-nu | length)"
-print $"TELNET events: ($dftel | polars into-nu | length)"
+print $"TCP events: ($dftcp | polars shape | polars into-nu | get rows | first)"
+print $"TELNET events: ($dftel | polars shape | polars into-nu | get rows | first)"
 
 print "\n--- 🏷️  STAT PAR TYPE D'HONEYPOT (HTTP ventilé par port) ---"
 print $"  ($honeypot_stats | length) types"
