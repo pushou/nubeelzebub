@@ -1,7 +1,9 @@
 #!/usr/bin/env nu
-# Affiche les résumés calculés par le pipeline Rust (CSV) à la façon du
-# script nushell d'origine, mais SANS recalculer le gros flux : le Rust fait
-# tout l'agrégat et n'écrit que des CSV minuscules (résumé, pas dataframe).
+# Affiche la sortie « identique au script nushell d'origine » à partir des
+# résumés CSV écrits par le pipeline Rust (petits résumés, jamais la dataframe
+# en nushell).
+# honeypot_stats / tcp_stats  -> format condensé "| ... | events=N | ips=M"
+# tcp_phases / tcp_attackers  -> table native nu.
 # Usage : nu view.nu [rép-json]   (défaut ./json)
 
 def main [dir: string = "json"] {
@@ -10,17 +12,19 @@ def main [dir: string = "json"] {
     let ph = (open $"($dir)/summary_tcp_phases.csv")
     let at = (open $"($dir)/summary_tcp_attackers.csv")
 
-    print "--- 🏷️  STAT PAR TYPE D'HONEYPOT (HTTP ventilé par port) ---"
-    print $"  ($hp | length) types"
-    print ($hp | select Honeypot Protocol Port Events UniqueIPs)
+    print $"honeypot_stats: ($hp | length) types"
+    for r in $hp {
+        print $"  ($r.Honeypot) | ($r.Protocol) | ($r.Port) | events=($r.Events) | ips=($r.UniqueIPs)"
+    }
 
-    print ""
-    print "--- 🛰️  HONEYNETS TCP : sessions et phases ---"
-    print ($ts | select Honeypot Port Events Sessions UniqueIPs Phases FirstSeen LastSeen | table -w 260)
-    print "  phases:"
-    print $ph
+    print $"tcp_stats: ($ts | length) honeynets"
+    for r in $ts {
+        print $"  ($r.Honeypot) | ($r.Port) | events=($r.Events) sessions=($r.Sessions) ips=($r.UniqueIPs) phases=($r.Phases)"
+    }
 
-    print ""
-    print "--- 🧲 Top IP sur honeynets TCP ---"
-    print ($at | first 10)
+    print "tcp_phases:"
+    print ($ph | table)
+
+    print "tcp_attackers top15:"
+    print ($at | table)
 }

@@ -66,28 +66,12 @@ fn main() -> Result<()> {
 
     // ── honeypot_stats : agrégé côté Rust, affiché par nushell via CSV.
     let hp = honeypot_stats(&fluxes)?;
-    let hp_df = hp_frame(&hp);
-    write_csv(&hp_df, "json/summary_honeypot_stats.csv")?;
-    eprintln!("honeypot_stats: {} types", hp.len());
-    for s in &hp {
-        eprintln!(
-            "  {} | {} | {} | events={} | ips={}",
-            s.honeypot, s.protocol, s.port, s.events, s.unique_ips
-        );
-    }
+    write_csv(&hp_frame(&hp), "json/summary_honeypot_stats.csv")?;
 
     // ── tcp_stats / tcp_phases / tcp_attackers : petits résumés côté Rust,
     //    affichés par nushell depuis les CSV.
     let ts = tcp_stats(&flux_tcp)?;
-    let ts_df = tcp_stats_frame(&ts);
-    write_csv(&ts_df, "json/summary_tcp_stats.csv")?;
-    eprintln!("tcp_stats: {} honeynets", ts.len());
-    for s in &ts {
-        eprintln!(
-            "  {} | {} | events={} sessions={} ips={} phases={}",
-            s.honeypot, s.port, s.events, s.sessions, s.unique_ips, s.phases
-        );
-    }
+    write_csv(&tcp_stats_frame(&ts), "json/summary_tcp_stats.csv")?;
     let phases = tcp_phases(&flux_tcp)?;
     write_csv(&phases, "json/summary_tcp_phases.csv")?;
     let attackers = tcp_attackers(&flux_tcp, 15)?;
