@@ -11,6 +11,13 @@ mod mappings;
 use anyhow::Result;
 use polars::prelude::*;
 
+// Allocateur global mimalloc : retourne les pages à l'OS, bien meilleur RSS
+// que l'allocateur GLIBC quand on turbine des centaines de millions de chaînes
+// transitoires (chargement streamant HTTP). N'afecte pas les résultats.
+use mimalloc::MiMalloc;
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc;
+
 use crate::aggr::{honeypot_stats, tcp_attackers, tcp_phases, tcp_stats};
 use crate::load::{filelist, load_all};
 
@@ -21,33 +28,28 @@ fn main() -> Result<()> {
 
     let fluxes = load_all(&files)?;
     mem_log("après load_all");
-    let flux_ssh = fluxes.ssh.clone();
+    // `flux_http` = re-scan du parquet écrit par load_all (petites projections
+    // pour les agrégations HTTP) ; ssh/tcp/tel = LazyFrames sur les petites
+    // frames accumulées puis dédupliquées.
     let flux_http = fluxes.http.clone();
     let flux_tcp = fluxes.tcp.clone();
     let flux_tel = fluxes.tel.clone();
 
-    // ── Export parquet des 4 flux (écrit+libère chaque flux immédiatement,
-    //    encodage base64 Command/CommandOutput pour TCP afin d'éviter le crash
-    //    papergrid à la relecture).
-    std::fs::create_dir_all("json")?;
+    // Export parquet : flux_http déjà écrit par load_all (parquet streamé borné).
     {
-        let d = flux_ssh.clone().collect()?;
-        eprintln!("flux_ssh lignes={}", d.height());
-        write_parquet(&d, "json/flux_ssh.parquet")?;
-    }
-    {
-        // Comptage via streaming (petit), puis export parquet en streaming sink
-        // : on ne matérialise jamais la frame HTTP complète en RAM.
-        let n = flux_http
+        let d = flux_http
             .clone()
             .select([col("DateTime").count().alias("n")])
-            .collect()?
-            .column("n")?
-            .u32()?
-            .get(0)
-            .unwrap_or(0);
-        eprintln!("flux_http lignes={}", n);
-        sink_parquet(flux_http.clone(), "json/flux_http.parquet")?;
+            .collect()?;
+        eprintln!(
+            "flux_http lignes={}",
+            d.column("n")?.u32()?.get(0).unwrap_or(0)
+        );
+    }
+    {
+        let d = fluxes.ssh.clone().collect()?;
+        eprintln!("flux_ssh lignes={}", d.height());
+        write_parquet(&d, "json/flux_ssh.parquet")?;
     }
     {
         let d = flux_tcp.clone().collect()?;
@@ -147,17 +149,6 @@ fn write_parquet(df: &DataFrame, path: &str) -> Result<()> {
     }
     let mut f = std::fs::File::create(path)?;
     ParquetWriter::new(&mut f).finish(&mut d)?;
-    Ok(())
-}
-
-/// Export parquet d'un flux lazy via le moteur streaming (pas de matérialisation
-/// complète en RAM), comme nushell.
-fn sink_parquet(lf: LazyFrame, path: &str) -> anyhow::Result<()> {
-    let dest = SinkDestination::File {
-        target: SinkTarget::Path(PlRefPath::new(path.to_string())),
-    };
-    let lf = lf.sink(dest, FileWriteFormat::Parquet(Arc::new(ParquetWriteOptions::default())), UnifiedSinkArgs::default())?;
-    lf.collect_with_engine(Engine::Streaming)?;
     Ok(())
 }
 

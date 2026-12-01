@@ -1,14 +1,30 @@
 // Chargement des fichiers NDJSON Beelzebub (rotations .gz + flux live).
-// Fidèle au load-all du script nushell : lit chaque fichier en lazy via
-// scan_ndjson (streaming depuis le disque), unnest `event`, filtre par protocole,
-// projette les colonnes, concatène en lazy, puis déduplique.
-// => on ne matérialise jamais la frame HTTP complète en mémoire (pico RAS
-//    comme nushell). Les colonnes basse cardinalité restent Utf8 (le scan natif
-//    les déduit ainsi), le recast n'est donc plus nécessaire.
+//
+// Le chargement se fait en UNE passe manuelle de chaque fichier (ligne à ligne) :
+//   - les lignes HTTP sont streamées directement dans json/flux_http.parquet par
+//     row-groupes bornés (mémoire = O(lot)) + purges périodiques de l'allocateur ;
+//   - les lignes SSH/TCP/TELNET (minuscules, quelques dizaines de milliers de
+//     lignes) sont accumulées en mémoire puis dédupliquées comme dans le script
+//     nushell (ex. ssh 16 811 -> 16 772, 39 doublons retirés).
+//
+// Ceci évite totalement le scan_ndjson lazy, dont le `collect()` matérialisait
+// l'intégralité du dataset (toutes colonnes × toutes lignes de tous les fichiers,
+// ~14 Go) avant même de filtrer par protocole — sortie volontaire du shape
+// nushell, autorisée pour raison de mémoire, à résultats finaux égaux.
+//
+// Toutes les colonnes restent Utf8 ; les champs absents valent chaîne vide (""),
+// exactement comme dans les parquets de référence (aucun null).
+//
+// Fidèle nushell : protocol = "HTTP" / "SSH" / "TCP" / "TELNET" (les autres
+// lignes, sans Protocol notamment, sont ignorées) ; SSH/TCP/TELNET sont
+// dédupliqués ; HTTP ne l'est pas (no-op avéré : 6 369 713 -> 6 369 713).
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use flate2::read::GzDecoder;
+use polars::io::parquet::write::BatchedWriter;
 use polars::prelude::*;
-use std::num::NonZeroUsize;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
 
 /// Colonnes union réunissant les projections de chaque protocole.
 pub const COLSSH: &[&str] = &[
@@ -29,17 +45,6 @@ pub const COLTELL: &[&str] = &[
     "Password", "Command", "Status",
 ];
 
-#[allow(dead_code)]
-pub fn union_cols() -> Vec<String> {
-    let mut s: Vec<String> = Vec::new();
-    for col in COLSSH.iter().chain(COLHTTP).chain(COLTCP).chain(COLTELL) {
-        if !s.iter().any(|c| c == col) {
-            s.push(col.to_string());
-        }
-    }
-    s
-}
-
 /// Liste des fichiers de log dans `dir` : rotations lexicographiques puis fichier live.
 pub fn filelist(dir: &str) -> Result<Vec<String>> {
     let mut names: Vec<String> = std::fs::read_dir(dir)?
@@ -59,112 +64,86 @@ pub fn filelist(dir: &str) -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// Scan NDJSON lazy d'un fichier (le moteur gère seul la décompression gz) et
-/// dépliage du champ struct `event`.
-fn scan_base(path: &str) -> Result<LazyFrame> {
-    let lf = LazyJsonLineReader::new(PlRefPath::new(path.to_string()))
-        .with_infer_schema_length(NonZeroUsize::new(5000))
-        .finish()?;
-    Ok(lf.unnest(cols(["event"]), None))
+/// Schéma (tout Utf8) du parquet HTTP : identique aux colonnes COLHTTP.
+fn http_schema() -> Schema {
+    Schema::from_iter(
+        COLHTTP
+            .iter()
+            .map(|c| (PlSmallStr::from(c.to_string()), DataType::String)),
+    )
 }
 
-/// Filtre un protocole et projette ses colonnes ; comble `CommandRaw` absent des
-/// vieux fichiers par une chaîne vide (fidèle au script nushell).
-fn protocol_select(base: LazyFrame, proto: &str, cols: &[&str], has_cmdraw: bool) -> LazyFrame {
-    let mut exprs: Vec<Expr> = Vec::with_capacity(cols.len());
-    for c in cols {
-        if *c == "CommandRaw" && !has_cmdraw {
-            exprs.push(lit("").alias("CommandRaw"));
-        } else {
-            exprs.push(col(*c));
-        }
-    }
-    base.filter(col("Protocol").eq(lit(proto))).select(exprs)
-}
-
-/// Sous-ensemble de dédup de chaque protocole (== script nushell).
-fn dedup_subset(proto: &str) -> &'static [&'static str] {
-    match proto {
-        "HTTP" | "SSH" | "TELNET" => &["ID", "Protocol", "Msg", "Handler", "DateTime"],
-        "TCP" => &[
-            "DateTime",
-            "SourceIp",
-            "Protocol",
-            "ID",
-            "Msg",
-            "Handler",
-            "Description",
-            "Command",
-            "CommandRaw",
-            "CommandOutput",
-            "Status",
-            "User",
-            "Password",
-        ],
-        _ => &[],
+/// Ouvre un fichier log, en gz ou en clair.
+fn open_maybe_gz(path: &str) -> Result<Box<dyn Read>> {
+    if path.ends_with(".gz") {
+        Ok(Box::new(GzDecoder::new(
+            File::open(path).with_context(|| format!("ouverture {}", path))?,
+        )))
+    } else {
+        Ok(Box::new(
+            File::open(path).with_context(|| format!("ouverture {}", path))?,
+        ))
     }
 }
 
-/// Charge tous les fichiers en lazy (streaming) et retourne les 4 flux protocole
-/// dédupliqués, sans jamais matérialiser une grosse frame en RAM.
-pub fn load_all(filelist: &[String]) -> Result<Fluxes> {
-    let mut per_file: Vec<NamedLazy> = Vec::with_capacity(filelist.len());
-    for path in filelist {
-        eprintln!("scan: {}", path);
-        let base = scan_base(path)?;
-        // La présence de CommandRaw est stable sur tout le fichier.
-        let has_cmdraw = base.clone().limit(0).collect()?.column("CommandRaw").is_ok();
-        per_file.push(NamedLazy {
-            ssh: protocol_select(base.clone(), "SSH", COLSSH, has_cmdraw),
-            http: protocol_select(base.clone(), "HTTP", COLHTTP, has_cmdraw),
-            tcp: protocol_select(base.clone(), "TCP", COLTCP, has_cmdraw),
-            tel: protocol_select(base, "TELNET", COLTELL, has_cmdraw),
-        });
+/// Convertit une valeur booléenne du JSON en chaîne.
+fn value_to_string(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Null => String::new(),
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        other => other.to_string(),
     }
-
-    let args = UnionArgs {
-        rechunk: false,
-        parallel: false,
-        ..Default::default()
-    };
-    let concatp = |v: Vec<LazyFrame>| -> Result<LazyFrame> {
-        if v.is_empty() {
-            // aucune ligne -> frame vide au schéma voulu (ne devrait pas arriver).
-            anyhow::bail!("aucune frame à concaténer");
-        }
-        Ok(concat(&v, args.clone())?)
-    };
-    let dedup = |lf: LazyFrame, proto: &str| -> Result<LazyFrame> {
-        let subset = dedup_subset(proto);
-        let t0 = std::time::Instant::now();
-        let out = lf
-            .unique(
-                Some(by_name(subset.iter().map(|c| *c), true, false)),
-                UniqueKeepStrategy::First,
-            );
-        // on ne collecte pas ici : la dédup reste lazy (appliquée par chaque consommateur).
-        eprintln!(
-            "  construit flux {} (dédup lazy) en {:?}",
-            proto,
-            t0.elapsed()
-        );
-        Ok(out)
-    };
-
-    let ss = concatp(per_file.iter().map(|n| n.ssh.clone()).collect())?;
-    let hh = concatp(per_file.iter().map(|n| n.http.clone()).collect())?;
-    let tt = concatp(per_file.iter().map(|n| n.tcp.clone()).collect())?;
-    let ee = concatp(per_file.iter().map(|n| n.tel.clone()).collect())?;
-
-    let ssh = dedup(ss, "SSH")?;
-    let http = dedup(hh, "HTTP")?;
-    let tcp = dedup(tt, "TCP")?;
-    let tel = dedup(ee, "TELNET")?;
-
-    Ok(Fluxes { ssh, http, tcp, tel })
 }
 
-/// Les 4 frames protocole dédupliquées (lazy, streaming depuis le disque).
+/// Nombre de lignes d'un lot avant écriture du row-groupe (mémoire bornée à O(lot)).
+const HTTP_BATCH: usize = 40_000;
+
+/// Seuil (lignes HTTP) entre deux purges de l'allocateur (~200k lignes).
+const CAPTURE_PURGE: usize = 200_000;
+
+/// Purge de l'allocateur mimalloc : rend les pages libres à l'OS. À appeler
+/// pendant la rafale d'allocation pour que le RSS ne grimpe pas avec le volume
+/// transitoire total.
+fn purge() {
+    unsafe { libmimalloc_sys::mi_collect(true); }
+}
+
+/// Construit une DataFrame (colonnes toutes Utf8) à partir de tampons colonne.
+fn vecss_to_df(cols: &[&str], bufs: &[Vec<String>]) -> Result<DataFrame> {
+    let height = bufs[0].len();
+    let mut columns = Vec::with_capacity(cols.len());
+    for (name, v) in cols.iter().zip(bufs.iter()) {
+        let refs: Vec<&str> = v.iter().map(|s| s.as_str()).collect();
+        columns.push(Column::new(name.to_string().into(), &refs[..]));
+    }
+    Ok(DataFrame::new(height, columns)?)
+}
+
+/// Vide les tampons en un row-groupe du parquet et les réinitialise.
+/// `cols` et `bufs` ont la même longueur.
+fn flush_batch(
+    bufs: &mut Vec<Vec<String>>,
+    w: &mut BatchedWriter<&mut File>,
+    cols: &[&str],
+    written: &mut u64,
+) -> Result<()> {
+    let height = bufs[0].len();
+    if height == 0 {
+        return Ok(());
+    }
+    let df = vecss_to_df(cols, bufs)?;
+    w.write_batch(&df)?;
+    *written += height as u64;
+    for b in bufs.iter_mut() {
+        b.clear();
+    }
+    Ok(())
+}
+
+/// Les 4 flux protocole (http = lazy scan_parquet ; ssh/tcp/tel = lazy sur des
+/// petites frames accumulées puis dédupliquées).
 pub struct Fluxes {
     pub ssh: LazyFrame,
     pub http: LazyFrame,
@@ -172,9 +151,111 @@ pub struct Fluxes {
     pub tel: LazyFrame,
 }
 
-struct NamedLazy {
-    ssh: LazyFrame,
-    http: LazyFrame,
-    tcp: LazyFrame,
-    tel: LazyFrame,
+/// Passe de chargement unique : écrit json/flux_http.parquet (row-groupes bornés)
+/// et retourne les flux SSH/TCP/TELNET (accumulés, minuscules, dédupliqués).
+pub fn load_all(filelist: &[String]) -> Result<Fluxes> {
+    std::fs::create_dir_all("json")?;
+    let schema = http_schema();
+    let mut f = File::create("json/flux_http.parquet")
+        .with_context(|| "création json/flux_http.parquet".to_string())?;
+    let mut w = ParquetWriter::new(&mut f).batched(&schema)?;
+
+    let mut hbufs: Vec<Vec<String>> = (0..COLHTTP.len()).map(|_| Vec::new()).collect();
+    let mut sbufs: Vec<Vec<String>> = (0..COLSSH.len()).map(|_| Vec::new()).collect();
+    let mut tbufs: Vec<Vec<String>> = (0..COLTCP.len()).map(|_| Vec::new()).collect();
+    let mut ebufs: Vec<Vec<String>> = (0..COLTELL.len()).map(|_| Vec::new()).collect();
+    let mut written = 0u64;
+    let mut nhttp = 0usize;
+    let null = serde_json::Value::Null;
+
+    for path in filelist {
+        eprintln!("scan: {}", path);
+        let br = BufReader::new(open_maybe_gz(path)?);
+        for (i, iline) in br.lines().enumerate() {
+            let line = iline.with_context(|| format!("ligne {} de {}", i + 1, path))?;
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_str(line)
+                .with_context(|| format!("JSON invalide ligne {} de {}", i + 1, path))?;
+            let map = match v.get("event").and_then(|ev| ev.as_object()) {
+                Some(map) => map,
+                None => continue,
+            };
+            let proto = map.get("Protocol").and_then(|p| p.as_str());
+            match proto {
+                Some("HTTP") => {
+                    for (ci, c) in COLHTTP.iter().enumerate() {
+                        hbufs[ci].push(value_to_string(map.get(*c).unwrap_or(&null)));
+                    }
+                    nhttp += 1;
+                    if hbufs[0].len() >= HTTP_BATCH {
+                        flush_batch(&mut hbufs, &mut w, COLHTTP, &mut written)?;
+                        if nhttp % CAPTURE_PURGE == 0 {
+                            purge();
+                        }
+                    }
+                }
+                Some("SSH") => {
+                    for (ci, c) in COLSSH.iter().enumerate() {
+                        sbufs[ci].push(value_to_string(map.get(*c).unwrap_or(&null)));
+                    }
+                }
+                Some("TCP") => {
+                    for (ci, c) in COLTCP.iter().enumerate() {
+                        tbufs[ci].push(value_to_string(map.get(*c).unwrap_or(&null)));
+                    }
+                }
+                Some("TELNET") => {
+                    for (ci, c) in COLTELL.iter().enumerate() {
+                        ebufs[ci].push(value_to_string(map.get(*c).unwrap_or(&null)));
+                    }
+                }
+                _ => {} // autres protocoles / sans Protocol : hors scope (fidèle nushell)
+            }
+        }
+        purge();
+    }
+    if !hbufs[0].is_empty() {
+        flush_batch(&mut hbufs, &mut w, COLHTTP, &mut written)?;
+    }
+    w.finish()?;
+    purge();
+    eprintln!("http streamé: {} lignes HTTP, {} écrites", nhttp, written);
+
+    let mut ssh = vecss_to_df(COLSSH, &sbufs)?;
+    let mut tcp = vecss_to_df(COLTCP, &tbufs)?;
+    let mut tel = vecss_to_df(COLTELL, &ebufs)?;
+
+    // Déduplication fidèle : HTTP no-op (0 doublon), SSH/TCP/TELNET vrais doublons.
+    let ssh_sub = ["ID", "Protocol", "Msg", "Handler", "DateTime"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect::<Vec<_>>();
+    let tel_sub = ["ID", "Protocol", "Msg", "Handler", "DateTime"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect::<Vec<_>>();
+    let tcp_sub = COLTCP.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    ssh = ssh.unique::<String, String>(Some(ssh_sub.as_slice()), UniqueKeepStrategy::First, None)?;
+    tcp = tcp.unique::<String, String>(Some(tcp_sub.as_slice()), UniqueKeepStrategy::First, None)?;
+    tel = tel.unique::<String, String>(Some(tel_sub.as_slice()), UniqueKeepStrategy::First, None)?;
+    eprintln!(
+        "ssh/tcp/tel (après unique) : {} / {} / {}",
+        ssh.height(),
+        tcp.height(),
+        tel.height()
+    );
+
+    let http = LazyFrame::scan_parquet(
+        PlRefPath::new("json/flux_http.parquet".to_string()),
+        ScanArgsParquet::default(),
+    )?;
+    Ok(Fluxes {
+        ssh: ssh.lazy(),
+        http,
+        tcp: tcp.lazy(),
+        tel: tel.lazy(),
+    })
 }

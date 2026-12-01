@@ -1,47 +1,42 @@
 31 fichiers de log dans ../log
-load: ../log/beelzebub.json.1.gz
-load: ../log/beelzebub.json.10.gz
-load: ../log/beelzebub.json.11.gz
-load: ../log/beelzebub.json.12.gz
-load: ../log/beelzebub.json.13.gz
-load: ../log/beelzebub.json.14.gz
-load: ../log/beelzebub.json.15.gz
-load: ../log/beelzebub.json.16.gz
-load: ../log/beelzebub.json.17.gz
-load: ../log/beelzebub.json.18.gz
-load: ../log/beelzebub.json.19.gz
-load: ../log/beelzebub.json.2.gz
-load: ../log/beelzebub.json.20.gz
-load: ../log/beelzebub.json.21.gz
-load: ../log/beelzebub.json.22.gz
-load: ../log/beelzebub.json.23.gz
-load: ../log/beelzebub.json.24.gz
-load: ../log/beelzebub.json.25.gz
-load: ../log/beelzebub.json.26.gz
-load: ../log/beelzebub.json.27.gz
-load: ../log/beelzebub.json.28.gz
-load: ../log/beelzebub.json.29.gz
-load: ../log/beelzebub.json.3.gz
-load: ../log/beelzebub.json.30.gz
-load: ../log/beelzebub.json.4.gz
-load: ../log/beelzebub.json.5.gz
-load: ../log/beelzebub.json.6.gz
-load: ../log/beelzebub.json.7.gz
-load: ../log/beelzebub.json.8.gz
-load: ../log/beelzebub.json.9.gz
-load: ../log/beelzebub.json
-lignes brutes (avant dédup): ssh=16811 http=6369713 tcp=11707 tel=33
-  dédup ssh : 16772 lignes en 3.355925ms
-  dédup http : 6369713 lignes en 516.310052ms
-  dédup tcp : 11681 lignes en 967.488µs
-  dédup tel : 22 lignes en 241.687µs
-[mem] après load_all : actuel=9.26 Go (pic atteint 10.35 Go)
+scan: ../log/beelzebub.json.1.gz
+scan: ../log/beelzebub.json.10.gz
+scan: ../log/beelzebub.json.11.gz
+scan: ../log/beelzebub.json.12.gz
+scan: ../log/beelzebub.json.13.gz
+scan: ../log/beelzebub.json.14.gz
+scan: ../log/beelzebub.json.15.gz
+scan: ../log/beelzebub.json.16.gz
+scan: ../log/beelzebub.json.17.gz
+scan: ../log/beelzebub.json.18.gz
+scan: ../log/beelzebub.json.19.gz
+scan: ../log/beelzebub.json.2.gz
+scan: ../log/beelzebub.json.20.gz
+scan: ../log/beelzebub.json.21.gz
+scan: ../log/beelzebub.json.22.gz
+scan: ../log/beelzebub.json.23.gz
+scan: ../log/beelzebub.json.24.gz
+scan: ../log/beelzebub.json.25.gz
+scan: ../log/beelzebub.json.26.gz
+scan: ../log/beelzebub.json.27.gz
+scan: ../log/beelzebub.json.28.gz
+scan: ../log/beelzebub.json.29.gz
+scan: ../log/beelzebub.json.3.gz
+scan: ../log/beelzebub.json.30.gz
+scan: ../log/beelzebub.json.4.gz
+scan: ../log/beelzebub.json.5.gz
+scan: ../log/beelzebub.json.6.gz
+scan: ../log/beelzebub.json.7.gz
+scan: ../log/beelzebub.json.8.gz
+scan: ../log/beelzebub.json.9.gz
+scan: ../log/beelzebub.json
+[mem] après load_all : actuel=0.02 Go (pic atteint 0.02 Go)
 flux_ssh lignes=16772
 flux_http lignes=6369713
 flux_tcp lignes=11681
 flux_telnet lignes=22
 parquet flux écrits
-[mem] après exports parquet : actuel=9.47 Go (pic atteint 10.35 Go)
+[mem] après exports parquet : actuel=12.90 Go (pic atteint 13.38 Go)
 honeypot_stats: 21 types
   Apache Maze (directory listing) | HTTP | 8888 | events=6366626 | ips=257
   SSH | SSH | 22 | events=16772 | ips=99
@@ -76,59 +71,3 @@ tcp_stats: 11 honeynets
   MySQL | 3306 | events=119 sessions=119 ips=36 phases=1
   Memcached | 11211 | events=73 sessions=40 ips=21 phases=2
   MQTT | 1883 | events=62 sessions=19 ips=14 phases=2
-tcp_phases:
-shape: (4, 2)
-┌─────────────────────────┬───────┐
-│ Msg                     ┆ count │
-│ ---                     ┆ ---   │
-│ str                     ┆ u32   │
-╞═════════════════════════╪═══════╡
-│ TCP Session Interaction ┆ 3540  │
-│ New TCP Session         ┆ 3540  │
-│ End TCP Session         ┆ 3539  │
-│ New TCP attempt         ┆ 1062  │
-└─────────────────────────┴───────┘
-tcp_attackers top15:
-shape: (15, 2)
-┌─────────────────┬───────┐
-│ SourceIp        ┆ count │
-│ ---             ┆ ---   │
-│ str             ┆ u32   │
-╞═════════════════╪═══════╡
-│ 196.217.240.66  ┆ 4384  │
-│ 172.233.120.230 ┆ 429   │
-│ 181.90.248.233  ┆ 175   │
-│ 109.250.19.163  ┆ 175   │
-│ 173.255.233.9   ┆ 98    │
-│ …               ┆ …     │
-│ 207.175.163.91  ┆ 55    │
-│ 35.195.11.198   ┆ 55    │
-│ 34.76.199.251   ┆ 55    │
-│ 118.71.118.99   ┆ 50    │
-│ 172.235.168.35  ┆ 45    │
-└─────────────────┴───────┘
-litellm: key_attempts=0 attack_ips=0 first= last=
-[mem] fin : actuel=9.48 Go (pic atteint 10.35 Go)
-	Command being timed: "./target/release/beelzebub_rust ../log"
-	User time (seconds): 49.13
-	System time (seconds): 4.63
-	Percent of CPU this job got: 134%
-	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:39.87
-	Average shared text size (kbytes): 0
-	Average unshared data size (kbytes): 0
-	Average stack size (kbytes): 0
-	Average total size (kbytes): 0
-	Maximum resident set size (kbytes): 10848144
-	Average resident set size (kbytes): 0
-	Major (requiring I/O) page faults: 0
-	Minor (reclaiming a frame) page faults: 3849842
-	Voluntary context switches: 2629
-	Involuntary context switches: 1254
-	Swaps: 0
-	File system inputs: 8
-	File system outputs: 464752
-	Socket messages sent: 0
-	Socket messages received: 0
-	Signals delivered: 0
-	Page size (bytes): 4096
-	Exit status: 0
