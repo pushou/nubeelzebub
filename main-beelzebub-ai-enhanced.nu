@@ -83,7 +83,17 @@ print "[ckpt] chargement terminé (load-all)"
 # ── Export PARQUET de chaque flux (polars), dès la dédup, sous json/flux_*.parquet
 $dfssh  | polars save --type parquet "json/flux_ssh.parquet"
 $dfhttp | polars save --type parquet "json/flux_http.parquet"
-$dftcp  | polars save --type parquet "json/flux_tcp.parquet"
+# flux_tcp : les colonnes Command/CommandOutput contiennent des payloads SMB
+# binaires (octets non-texte, ex. ÿ). papergrid (rendu nushell) panique en
+# tronquant par octet au milieu d'un caractère multi-octet. On encode ces deux
+# colonnes en base64 À L'ÉCRITURE uniquement (réversible, zéro perte) pour
+# garantir la relecture ; $dftcp en mémoire reste inchangé (MongoDB utilise
+# CommandRaw, déjà échappé en ASCII).
+($dftcp
+  | polars into-nu
+  | each { |r| $r | upsert Command { |x| ($x.Command | encode base64) } | upsert CommandOutput { |x| ($x.CommandOutput | default "" | encode base64) } }
+  | polars into-df
+  | polars save --type parquet "json/flux_tcp.parquet")
 $dftel  | polars save --type parquet "json/flux_telnet.parquet"
 print "[ckpt] parquet des 4 flux sauvegardés (json/flux_*)"
 
