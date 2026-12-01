@@ -35,6 +35,8 @@ echo "▶ exécution du pipeline…"
 if command -v nu >/dev/null 2>&1; then
     echo "▶ affichage des résumés (nu view.nu)…"
     nu view.nu "$ROOT/json"
+    echo "▶ affichage du rapport complet (nu rapport.nu)…"
+    nu rapport.nu "$ROOT/json"
 else
     echo "⚠ nushell absent : résumés CSV dispo dans $ROOT/json"
 fi

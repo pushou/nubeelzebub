@@ -586,24 +586,32 @@ pub fn dns_anomalies(flux: &Fluxes) -> Result<()> {
 
 /// ι) Payloads HTTP suspects — count (Body lit. contains probe tokens).
 pub fn http_payloads(flux: &Fluxes) -> Result<()> {
+    // Fidèle au script source : `str contains` LITTÉRAL de la chaîne pipe-joinée
+    // (pas une regex) → contains_literal, inoffensif si la chaîne contient des
+    // métacaractères.
     let pat = "php|eval|base64_decode|shell_exec|passthru|system(|/bin/sh|/bin/bash|cmd.exe";
     let df = flux
         .http
         .clone()
-        .filter(col("Body").str().contains(lit(pat), true))
+        .filter(col("Body").str().contains_literal(lit(pat)))
         .select([col("Body").count().alias("n")])
         .collect()?;
     let n = cint(df.column("n")?, 0);
     append_count("http_payloads", n)
 }
 
-/// κ) compteurs SSH (persistence, user_mod, priv_esc, sys_mod, recon, crypto, evidence).
-pub fn ssh_counts(flux: &Fluxes) -> Result<()> {
-    let df = flux.ssh.clone().select([col("Command"), col("SourceIp"), col("DateTime")]).collect()?;
-    let cmd = df.column("Command")?;
-    let src = df.column("SourceIp")?;
-    let dt = df.column("DateTime")?;
+/// compte les lignes dont Command matche la regex (comme `polars contains`).
+fn count_contains(lf: LazyFrame, pat: &str) -> Result<i64> {
+    let n = lf
+        .filter(col("Command").str().contains(lit(pat), false))
+        .select([col("Command").count().alias("n")])
+        .collect()?;
+    Ok(cint(n.column("n")?, 0))
+}
 
+/// κ) compteurs SSH (persistence, user_mod, priv_esc, sys_mod, recon, crypto, evidence).
+/// Chaque catégorie = filtre regex lazy (fidèle au `polars contains` du script source) + count.
+pub fn ssh_counts(flux: &Fluxes) -> Result<()> {
     let pats: Vec<(&str, &str)> = vec![
         ("cron", "\\b(crontab|cron)\\b"),
         ("user_mod", "\\b(useradd|usermod|userdel|passwd|adduser|addgroup|deluser|delgroup)\\b"),
@@ -613,33 +621,30 @@ pub fn ssh_counts(flux: &Fluxes) -> Result<()> {
         ("crypto", "xmrig|minergate|cpuminer|coinhive|stratum|mine.php|monero|bitcoin|miner|cryptonight|kawpow"),
         ("evidence", "rm -rf|history -c|shred|wipe|srm"),
     ];
-    let mut counts: std::collections::HashMap<&str, i64> = Default::default();
-    for i in 0..df.height() {
-        let c = cstr(cmd, i);
-        for (k, pat) in &pats {
-            // strings contains — évite de matcher le token vide globalement
-            if !c.is_empty() && c.contains(pat) {
-                *counts.entry(k).or_insert(0) += 1;
-            }
-        }
-    }
-    // crypto monox : faut compter chaque ligne matchant une fois (déjà dans boucle)
-    for (k, _) in &pats {
-        append_count(k, *counts.get(k).unwrap_or(&0))?;
+    for (k, pat) in &pats {
+        let n = count_contains(flux.ssh.clone(), pat)?;
+        append_count(k, n)?;
     }
 
-    // evidence_tampering_by_cmd : group-by explicit, liste d'IPs.
+    // evidence_tampering_by_cmd : filtre regex lazy → group-by commande, liste IPs.
+    let ev = flux
+        .ssh
+        .clone()
+        .filter(col("Command").str().contains(lit("rm -rf|history -c|shred|wipe|srm"), false))
+        .select([col("Command"), col("SourceIp")])
+        .collect()?;
+    let ec = ev.column("Command")?;
+    let es = ev.column("SourceIp")?;
     let mut bycmd: std::collections::HashMap<String, (std::collections::HashSet<String>, i64)> =
         Default::default();
-    for i in 0..df.height() {
-        let c = cstr(cmd, i);
-        if c.contains("rm -rf") || c.contains("history -c") || c.contains("shred")
-            || c.contains("wipe") || c.contains("srm")
-        {
-            let e = bycmd.entry(c.clone()).or_insert((Default::default(), 0));
-            e.0.insert(cstr(src, i));
-            e.1 += 1;
+    for i in 0..ev.height() {
+        let c = cstr(ec, i);
+        if c.is_empty() {
+            continue;
         }
+        let e = bycmd.entry(c.clone()).or_insert((Default::default(), 0));
+        e.0.insert(cstr(es, i));
+        e.1 += 1;
     }
     let mut erows: Vec<(String, i64, i64, String)> = bycmd
         .into_iter()
@@ -665,7 +670,7 @@ pub fn ssh_counts(flux: &Fluxes) -> Result<()> {
     let crypto_rows = flux
         .ssh
         .clone()
-        .filter(col("Command").str().contains(lit("xmrig|minergate|cpuminer|coinhive|stratum|mine.php|monero|bitcoin|miner|cryptonight|kawpow"), true))
+        .filter(col("Command").str().contains(lit("xmrig|minergate|cpuminer|coinhive|stratum|mine.php|monero|bitcoin|miner|cryptonight|kawpow"), false))
         .select([col("SourceIp"), col("Command"), col("DateTime")])
         .collect()?;
     let cr = if crypto_rows.height() > 10 {
@@ -674,10 +679,6 @@ pub fn ssh_counts(flux: &Fluxes) -> Result<()> {
         crypto_rows.clone()
     };
     write_csv(&cr, "json/rpt_crypto.csv")?;
-    // dt unused
-    let _ = cstr(dt, 0);
-    let _ = cstr(src, 0);
-    let _ = cstr(cmd, 0);
     Ok(())
 }
 
