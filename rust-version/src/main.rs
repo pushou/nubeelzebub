@@ -7,6 +7,7 @@ mod decode;
 mod litellm;
 mod load;
 mod mappings;
+mod report;
 
 use anyhow::Result;
 use polars::prelude::*;
@@ -85,6 +86,12 @@ fn main() -> Result<()> {
         ll.key_attempts, ll.attack_ips, ll.first_seen, ll.last_seen
     );
     mem_log("fin");
+
+    // ── Rapport complet (toutes les sections d'affichage du script source) :
+    //    analyse agrégée → écrit des CSV minuscules dans json/.
+    report::run_all(&fluxes)?;
+    eprintln!("rapport: CSV d'affichage écrits (affichage : nu rapport.nu)");
+    mem_log("après report::run_all");
 
     Ok(())
 }
