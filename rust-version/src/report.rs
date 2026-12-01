@@ -944,7 +944,53 @@ pub fn misc(flux: &Fluxes) -> Result<()> {
 }
 
 /// exécute toute l'analyse → écrit tous les CSV d'affichage.
+/// φ) Totaux globaux affichés en tête de rapport : IP distinctes (union des
+/// 4 flux) + première/dernière date d'enregistrement → json/rpt_global.csv.
+pub fn global_meta(flux: &Fluxes) -> Result<()> {
+    let flows = [&flux.ssh, &flux.http, &flux.tcp, &flux.tel];
+    let mut distinct: std::collections::HashSet<String> = Default::default();
+    let mut first: Option<String> = None;
+    let mut last: Option<String> = None;
+    for lf in flows {
+        let dip = lf
+            .clone()
+            .select([col("SourceIp")])
+            .unique(None, UniqueKeepStrategy::First)
+            .collect()?;
+        let dc = dip.column("SourceIp")?;
+        for i in 0..dc.len() {
+            let s = cstr(dc, i);
+            if !s.is_empty() {
+                distinct.insert(s);
+            }
+        }
+        let mm = lf
+            .clone()
+            .select([col("DateTime").min().alias("mn"), col("DateTime").max().alias("mx")])
+            .collect()?;
+        let mn = cstr(mm.column("mn")?, 0);
+        let mx = cstr(mm.column("mx")?, 0);
+        if !mn.is_empty() && first.as_ref().map_or(true, |f| mn.as_str() < f.as_str()) {
+            first = Some(mn);
+        }
+        if !mx.is_empty() && last.as_ref().map_or(true, |l| mx.as_str() > l.as_str()) {
+            last = Some(mx);
+        }
+    }
+    let df = DataFrame::new(
+        1,
+        vec![
+            Column::new("distinct_ips".into(), vec![distinct.len() as i64]),
+            Column::new("first_seen".into(), vec![first.unwrap_or_default()]),
+            Column::new("last_seen".into(), vec![last.unwrap_or_default()]),
+        ],
+    )?;
+    write_csv(&df, "json/rpt_global.csv")
+}
+
+/// point d'entrée : toutes les analyses → petits CSV dans json/.
 pub fn run_all(flux: &Fluxes) -> Result<()> {
+    global_meta(flux)?;
     summary_counts(flux)?;
     tcp_payloads(flux, 10)?;
     mongo_analysis(flux)?;

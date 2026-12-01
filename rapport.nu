@@ -14,7 +14,7 @@ def open_all [dir: string] {
               "rpt_multi_channel" "rpt_http_only" "rpt_evidence_by_cmd" "rpt_crypto"
               "rpt_litellm_endpoint" "rpt_litellm_attackers" "rpt_litellm_ua" "rpt_litellm_timeline"
               "rpt_password10" "rpt_urls" "rpt_command_frequency" "rpt_first_seen"
-              "rpt_dl_ssh" "rpt_dl_http"] {
+              "rpt_dl_ssh" "rpt_dl_http" "rpt_global"] {
         if ($"($dir)/($f).csv" | path exists) {
             $c = ($c | upsert $f (open $"($dir)/($f).csv"))
         } else {
@@ -40,6 +40,14 @@ def affiche_rapport [c: record] {
     print "\n═══════════════════════════════════════════════"
     print "  ANALYSE CYBER — BEELZEBUB HONEYPOT (ENHANCED)"
     print "═══════════════════════════════════════════════\n"
+
+    # ── totaux globaux (IP distinctes + fenêtre temporelle) ──
+    let g = ($c.rpt_global | first)
+    print "── Totaux globaux ──"
+    print $"IP distinctes — union SSH HTTP TCP TELNET : ($g.distinct_ips)"
+    print $"Premier enregistrement : ($g.first_seen)"
+    print $"Dernier enregistrement : ($g.last_seen)"
+
     print $"SSH events: ($ssh)"
     print $"HTTP events: ($http)"
     print $"LiteLLM honeypot (port 4000): ($litellm) events\n"
