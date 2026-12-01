@@ -1,4 +1,0 @@
-SSH dedup = $16223
-HTTP dedup = $5020544
-TCP dedup = $10927
-TEL dedup = $20

@@ -6,3 +6,5 @@ json
 *.json
 old/
 
+/scratch/
+scratch/
