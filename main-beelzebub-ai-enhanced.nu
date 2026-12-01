@@ -80,6 +80,13 @@ let dftel = ($all.tel
 let all = null  # libérer le record union temporaire
 print "[ckpt] chargement terminé (load-all)"
 
+# ── Export PARQUET de chaque flux (polars), dès la dédup, sous json/flux_*.parquet
+$dfssh  | polars save --type parquet "json/flux_ssh.parquet"
+$dfhttp | polars save --type parquet "json/flux_http.parquet"
+$dftcp  | polars save --type parquet "json/flux_tcp.parquet"
+$dftel  | polars save --type parquet "json/flux_telnet.parquet"
+print "[ckpt] parquet des 4 flux sauvegardés (json/flux_*)"
+
 # ──────────────────────────────────────────────
 # 1b. Analyse Honeypot LiteLLM — port 4000
 # ──────────────────────────────────────────────
