@@ -20,6 +20,7 @@ fn main() -> Result<()> {
     eprintln!("{} fichiers de log dans {}", files.len(), logdir);
 
     let fluxes = load_all(&files)?;
+    mem_log("après load_all");
     let flux_ssh = fluxes.ssh.clone();
     let flux_http = fluxes.http.clone();
     let flux_tcp = fluxes.tcp.clone();
@@ -50,6 +51,7 @@ fn main() -> Result<()> {
         write_parquet(&d, "json/flux_telnet.parquet")?;
     }
     eprintln!("parquet flux écrits");
+    mem_log("après exports parquet");
 
     // ── honeypot_stats
     let hp = honeypot_stats(&fluxes)?;
@@ -79,13 +81,62 @@ fn main() -> Result<()> {
         "litellm: key_attempts={} attack_ips={} first={} last={}",
         ll.key_attempts, ll.attack_ips, ll.first_seen, ll.last_seen
     );
+    mem_log("fin");
 
     Ok(())
 }
 
+/// RSS courant (VmRSS) lisible depuis /proc sous Linux.
+fn peak_mem_gb() -> f64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    status
+        .lines()
+        .find(|l| l.starts_with("VmRSS:"))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|k| k.parse::<f64>().ok())
+        .map(|k| k / 1024.0 / 1024.0)
+        .unwrap_or(0.0)
+}
+
+/// Pic RSS maximal atteint (VmHWM) - mesure fiable du vrai pic mémoire.
+fn max_mem_gb() -> f64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    status
+        .lines()
+        .find(|l| l.starts_with("VmHWM:"))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|k| k.parse::<f64>().ok())
+        .map(|k| k / 1024.0 / 1024.0)
+        .unwrap_or(0.0)
+}
+
+fn mem_log(tag: &str) {
+    eprintln!(
+        "[mem] {} : actuel={:.2} Go (pic atteint {:.2} Go)",
+        tag,
+        peak_mem_gb(),
+        max_mem_gb()
+    );
+}
+
 fn write_parquet(df: &DataFrame, path: &str) -> Result<()> {
-    let mut f = std::fs::File::create(path)?;
     let mut d = df.clone();
+    // Recast Categorical/Enum -> Utf8 pour produire exactement le même schéma
+    // (chaînes) que la référence nushell.
+    let recast: Vec<PlSmallStr> = d
+        .columns()
+        .iter()
+        .filter(|c| matches!(c.dtype(), DataType::Categorical(..) | DataType::Enum(..)))
+        .map(|c| c.name().clone())
+        .collect();
+    if !recast.is_empty() {
+        let mut lf = d.clone().lazy();
+        for name in &recast {
+            lf = lf.with_column(col(name.clone()).cast(DataType::String));
+        }
+        d = lf.collect()?;
+    }
+    let mut f = std::fs::File::create(path)?;
     ParquetWriter::new(&mut f).finish(&mut d)?;
     Ok(())
 }
