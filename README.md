@@ -20,14 +20,52 @@ To use these scripts, you must have the following installed and configured:
 
 ---
 
-## 🚀 Usage
+## 🦀 Version Rust/polars (recommandée)
+
+Portage Rust du pipeline Beelzebub, pensé pour les **gros volumes** de logs
+honeypot (~2 Go) avec une contrainte mémoire stricte (< 6–7 Go).
+
+- Le Rust charge chaque flux une **seule fois** (passe unique), agrège et écrit
+  de **minuscules CSV** dans `./json/` — jamais les gros flux ne transitent en
+  mémoire nushell.
+- L'**affichage reste en nushell** (`view.nu` / `rapport.nu`), fidèle aux tables
+  du script d'origine, mais sur de petits résumés.
+
+### Lancer
+
+```bash
+./run.sh            # logs ./log → parquets + résumés CSV dans ./json
+LOGDIR=/path ./run.sh
+BUILD=0 ./run.sh    # ne pas reconstruire (binaire déjà à jour)
+```
+
+Le script : build release de `rust-version/` → exécution du binaire →
+`nu view.nu` (résumés) → `nu rapport.nu` (rapport complet).
+
+### Sorties
+
+- **Parquets de flux** : `flux_http/ssh/tcp/telnet.parquet` + `attacks_by_honeypot.parquet`.
+- **Résumés** : `summary_counts.csv` + `rpt_*.csv` (TOP IP, mots de passe,
+  multi-protocole, LiteLLM, téléchargements SSH/HTTP, destruction de preuves,
+  cryptomining, etc.).
+
+Exécution mesurée sur ~2 Go de logs : **RAM max ≈ 1,2–1,5 Go**, durée ≈ 30 s.
+
+---
+
+## 🚀 Usage (version Nushell historique)
+
+> La section ci-dessous décrit la version Nushell d'origine (script unique
+> `main-beelzebub-ai-enhanced.nu`). La version Rust ci-dessus est plus rapide
+> et plus économe en mémoire pour les gros logs.
 
 ### 1. Extract to JSON
-Generate processed outputs in the `./json` directory:
+Génère les sorties dans le répertoire `./json` :
 ```nushell
 source main-beel.nu
+```
 
-2. Data Exploration
+### 2. Data Exploration
 
 Use these commands to interactively browse the captured logs:
 
