@@ -29,4 +29,14 @@ echo "▶ exécution du pipeline…"
 
 /usr/bin/time -v "$BIN" "$LOGDIR"
 
-echo "✔ terminé (parquets dans $ROOT/json)"
+# Affichage des résumés : le Rust a écrit les CSV (json/summary_*.csv),
+# nushell les lit et les affiche en tables native (petits résumés, pas la
+# dataframe), fidèle au script d'origine mais sans le gros flux en nushell.
+if command -v nu >/dev/null 2>&1; then
+    echo "▶ affichage des résumés (nu view.nu)…"
+    nu view.nu "$ROOT/json"
+else
+    echo "⚠ nushell absent : résumés CSV dispo dans $ROOT/json"
+fi
+
+echo "✔ terminé (parquets + résumés CSV dans $ROOT/json)"

@@ -7,7 +7,6 @@ mod decode;
 mod litellm;
 mod load;
 mod mappings;
-mod nuview;
 
 use anyhow::Result;
 use polars::prelude::*;
@@ -19,7 +18,7 @@ use mimalloc::MiMalloc;
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
-use crate::aggr::{honeypot_stats, tcp_attackers, tcp_phases, tcp_stats};
+use crate::aggr::{honeypot_stats, tcp_attackers, tcp_phases, tcp_stats, HoneypotStat, TcpStat};
 use crate::load::{filelist, load_all};
 
 fn main() -> Result<()> {
@@ -65,27 +64,35 @@ fn main() -> Result<()> {
     eprintln!("parquet flux écrits");
     mem_log("après exports parquet");
 
-    // ── honeypot_stats
+    // ── honeypot_stats : agrégé côté Rust, affiché par nushell via CSV.
     let hp = honeypot_stats(&fluxes)?;
+    let hp_df = hp_frame(&hp);
+    write_csv(&hp_df, "json/summary_honeypot_stats.csv")?;
     eprintln!("honeypot_stats: {} types", hp.len());
     for s in &hp {
-        eprintln!("  {} | {} | {} | events={} | ips={}",
-            s.honeypot, s.protocol, s.port, s.events, s.unique_ips);
+        eprintln!(
+            "  {} | {} | {} | events={} | ips={}",
+            s.honeypot, s.protocol, s.port, s.events, s.unique_ips
+        );
     }
 
-    // ── tcp_stats / tcp_phases / tcp_attackers
+    // ── tcp_stats / tcp_phases / tcp_attackers : petits résumés côté Rust,
+    //    affichés par nushell depuis les CSV.
     let ts = tcp_stats(&flux_tcp)?;
+    let ts_df = tcp_stats_frame(&ts);
+    write_csv(&ts_df, "json/summary_tcp_stats.csv")?;
     eprintln!("tcp_stats: {} honeynets", ts.len());
     for s in &ts {
-        eprintln!("  {} | {} | events={} sessions={} ips={} phases={}",
-            s.honeypot, s.port, s.events, s.sessions, s.unique_ips, s.phases);
+        eprintln!(
+            "  {} | {} | events={} sessions={} ips={} phases={}",
+            s.honeypot, s.port, s.events, s.sessions, s.unique_ips, s.phases
+        );
     }
     let phases = tcp_phases(&flux_tcp)?;
-    eprintln!("tcp_phases:");
-    print_df(&phases);
+    write_csv(&phases, "json/summary_tcp_phases.csv")?;
     let attackers = tcp_attackers(&flux_tcp, 15)?;
-    eprintln!("tcp_attackers top15:");
-    print_df(&attackers);
+    write_csv(&attackers, "json/summary_tcp_attackers.csv")?;
+    eprintln!("résumés CSV écrits dans json/ (affichage : nu view.nu)");
 
     // ── LiteLLM
     let ll = litellm::litellm_analysis(&flux_http)?;
@@ -181,6 +188,53 @@ fn write_parquet_tcp(df: &DataFrame, path: &str) -> Result<()> {
     write_parquet(&out, path)
 }
 
-fn print_df(df: &DataFrame) {
-    eprintln!("{}", crate::nuview::nu_table(df));
+fn write_csv(df: &DataFrame, path: &str) -> Result<()> {
+    use polars::io::csv::write::CsvWriter;
+    let mut f = std::fs::File::create(path)?;
+    CsvWriter::new(&mut f)
+        .include_header(true)
+        .finish(&mut df.clone())?;
+    Ok(())
+}
+
+/// hp → DataFrame colonnes conformes à la nomenclature nushell.
+fn hp_frame(hp: &[HoneypotStat]) -> DataFrame {
+    let honeypot: Vec<String> = hp.iter().map(|s| s.honeypot.clone()).collect();
+    let protocol: Vec<String> = hp.iter().map(|s| s.protocol.clone()).collect();
+    let port: Vec<String> = hp.iter().map(|s| s.port.clone()).collect();
+    let events: Vec<i64> = hp.iter().map(|s| s.events).collect();
+    let ips: Vec<i64> = hp.iter().map(|s| s.unique_ips).collect();
+    let len = hp.len();
+    DataFrame::new(len, vec![
+        Column::new("Honeypot".into(), honeypot),
+        Column::new("Protocol".into(), protocol),
+        Column::new("Port".into(), port),
+        Column::new("Events".into(), events),
+        Column::new("UniqueIPs".into(), ips),
+    ])
+    .expect("hp frame")
+}
+
+/// ts → DataFrame colonnes conformes à la nomenclature nushell.
+fn tcp_stats_frame(ts: &[TcpStat]) -> DataFrame {
+    let honeypot: Vec<String> = ts.iter().map(|s| s.honeypot.clone()).collect();
+    let port: Vec<String> = ts.iter().map(|s| s.port.clone()).collect();
+    let events: Vec<i64> = ts.iter().map(|s| s.events).collect();
+    let sessions: Vec<i64> = ts.iter().map(|s| s.sessions).collect();
+    let ips: Vec<i64> = ts.iter().map(|s| s.unique_ips).collect();
+    let phases: Vec<i64> = ts.iter().map(|s| s.phases).collect();
+    let first: Vec<String> = ts.iter().map(|s| s.first_seen.clone()).collect();
+    let last: Vec<String> = ts.iter().map(|s| s.last_seen.clone()).collect();
+    let len = ts.len();
+    DataFrame::new(len, vec![
+        Column::new("Honeypot".into(), honeypot),
+        Column::new("Port".into(), port),
+        Column::new("Events".into(), events),
+        Column::new("Sessions".into(), sessions),
+        Column::new("UniqueIPs".into(), ips),
+        Column::new("Phases".into(), phases),
+        Column::new("FirstSeen".into(), first),
+        Column::new("LastSeen".into(), last),
+    ])
+    .expect("tcp frame")
 }
