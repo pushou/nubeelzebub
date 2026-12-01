@@ -1842,6 +1842,7 @@ dependencies = [
  "crossbeam-queue",
  "fast-float2",
  "fastrand",
+ "flate2",
  "fs4",
  "futures",
  "glob",
@@ -1875,6 +1876,7 @@ dependencies = [
  "simdutf8",
  "tokio",
  "zmij",
+ "zstd",
 ]
 
 [[package]]
@@ -1945,6 +1947,7 @@ dependencies = [
  "polars-utils",
  "rayon",
  "recursive",
+ "tokio",
 ]
 
 [[package]]

@@ -1,13 +1,14 @@
 // Chargement des fichiers NDJSON Beelzebub (rotations .gz + flux live).
-// Reproche load-all du script : lit chaque fichier une fois, extrait `event`,
-// sélectionne les colonnes union, split par protocole, déduplique.
+// Fidèle au load-all du script nushell : lit chaque fichier en lazy via
+// scan_ndjson (streaming depuis le disque), unnest `event`, filtre par protocole,
+// projette les colonnes, concatène en lazy, puis déduplique.
+// => on ne matérialise jamais la frame HTTP complète en mémoire (pico RAS
+//    comme nushell). Les colonnes basse cardinalité restent Utf8 (le scan natif
+//    les déduit ainsi), le recast n'est donc plus nécessaire.
 
-use anyhow::{Context, Result};
-use flate2::read::GzDecoder;
-use polars::chunked_array::builder::CategoricalChunkedBuilder;
+use anyhow::Result;
 use polars::prelude::*;
-use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::num::NonZeroUsize;
 
 /// Colonnes union réunissant les projections de chaque protocole.
 pub const COLSSH: &[&str] = &[
@@ -27,22 +28,6 @@ pub const COLTELL: &[&str] = &[
     "DateTime", "SourceIp", "Protocol", "ID", "Msg", "Handler", "Description", "User",
     "Password", "Command", "Status",
 ];
-
-/// Colonnes basses cardinalité encodées en Categorical pendant le chargement
-/// (dictionnaire partagé par colonne -> fort gain mémoire sur la grosse frame HTTP).
-/// Ne pas y mettre de colonne utilisée par `.str.*` en aval (ex. Description, Body).
-pub const LOWCARD_HTTP: &[&str] = &[
-    "Protocol", "Msg", "Handler", "HTTPMethod", "TLSServerName", "HostHTTPRequest",
-];
-
-/// Colonnes encodées en Categorical par protocole (HTTP uniquement : les autres flux
-/// sont minuscules et on borne le risque de non-fidélité).
-pub fn lowcard_for(proto: &str) -> &'static [&'static str] {
-    match proto {
-        "HTTP" => LOWCARD_HTTP,
-        _ => &[],
-    }
-}
 
 #[allow(dead_code)]
 pub fn union_cols() -> Vec<String> {
@@ -74,180 +59,122 @@ pub fn filelist(dir: &str) -> Result<Vec<String>> {
     Ok(names)
 }
 
-fn open_maybe_gz(path: &str) -> Result<Box<dyn Read>> {
-    if path.ends_with(".gz") {
-        Ok(Box::new(GzDecoder::new(
-            File::open(path).with_context(|| format!("ouverture {}", path))?,
-        )))
-    } else {
-        Ok(Box::new(
-            File::open(path).with_context(|| format!("ouverture {}", path))?,
-        ))
-    }
+/// Scan NDJSON lazy d'un fichier (le moteur gère seul la décompression gz) et
+/// dépliage du champ struct `event`.
+fn scan_base(path: &str) -> Result<LazyFrame> {
+    let lf = LazyJsonLineReader::new(PlRefPath::new(path.to_string()))
+        .with_infer_schema_length(NonZeroUsize::new(5000))
+        .finish()?;
+    Ok(lf.unnest(cols(["event"]), None))
 }
 
-fn value_to_string(v: &serde_json::Value) -> String {
-    match v {
-        serde_json::Value::Null => String::new(),
-        serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Number(n) => n.to_string(),
-        serde_json::Value::Bool(b) => b.to_string(),
-        other => other.to_string(),
-    }
-}
-
-/// Tampon d'une colonne pendant l'accumulation : chaîne Utf8 (haute cardinalité)
-/// ou Categorical (basse cardinalité) pour ne stocker que des codes u32 à la volée.
-enum CBuf {
-    Str(Vec<String>),
-    Cat(CategoricalChunkedBuilder<Categorical32Type>),
-}
-
-/// Accumulateur d'un protocole : marqueur, projection et tampons par colonne.
-struct ProtoAcc {
-    proto: &'static str,
-    cols: &'static [&'static str],
-    bufs: Vec<CBuf>,
-}
-
-fn make_acc(cols: &'static [&'static str], proto: &'static str) -> ProtoAcc {
-    let lowcard = lowcard_for(proto);
-    let mut bufs = Vec::with_capacity(cols.len());
+/// Filtre un protocole et projette ses colonnes ; comble `CommandRaw` absent des
+/// vieux fichiers par une chaîne vide (fidèle au script nushell).
+fn protocol_select(base: LazyFrame, proto: &str, cols: &[&str], has_cmdraw: bool) -> LazyFrame {
+    let mut exprs: Vec<Expr> = Vec::with_capacity(cols.len());
     for c in cols {
-        if lowcard.contains(c) {
-            let dtype = DataType::from_categories(Categories::new(
-                PlSmallStr::from(c.to_string()),
-                PlSmallStr::from_static(""),
-                CategoricalPhysical::U32,
-            ));
-            bufs.push(CBuf::Cat(CategoricalChunkedBuilder::<Categorical32Type>::new(
-                PlSmallStr::from(c.to_string()),
-                dtype,
-            )));
+        if *c == "CommandRaw" && !has_cmdraw {
+            exprs.push(lit("").alias("CommandRaw"));
         } else {
-            bufs.push(CBuf::Str(Vec::new()));
+            exprs.push(col(*c));
         }
     }
-    ProtoAcc { proto, cols, bufs }
+    base.filter(col("Protocol").eq(lit(proto))).select(exprs)
 }
 
-/// Lit un fichier NDJSON en une passe et répartit chaque ligne `event` vers les
-/// tampons des 4 accumulateurs. Les colonnes basse cardinalité sont encodées en
-/// Categorical sur place (fort gain mémoire sur la grosse frame HTTP).
-fn accumulate(path: &str, accs: &mut [ProtoAcc; 4]) -> Result<()> {
-    let r = open_maybe_gz(path)?;
-    let br = BufReader::new(r);
-    let null = serde_json::Value::Null;
-    for (i, line) in br.lines().enumerate() {
-        let line = line?;
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let v: serde_json::Value = serde_json::from_str(line)
-            .with_context(|| format!("JSON invalide ligne {} de {}", i + 1, path))?;
-        let map = match v.get("event").and_then(|ev| ev.as_object()) {
-            Some(map) => map,
-            None => continue,
-        };
-        let protocol = map
-            .get("Protocol")
-            .and_then(|p| p.as_str())
-            .unwrap_or("");
-        for acc in accs.iter_mut() {
-            if acc.proto != protocol {
-                continue;
-            }
-            for (ci, c) in acc.cols.iter().enumerate() {
-                let val = value_to_string(map.get(*c).unwrap_or(&null));
-                match &mut acc.bufs[ci] {
-                    CBuf::Str(v) => v.push(val),
-                    CBuf::Cat(b) => b.append_str(&val)?,
-                }
-            }
-            break;
-        }
+/// Sous-ensemble de dédup de chaque protocole (== script nushell).
+fn dedup_subset(proto: &str) -> &'static [&'static str] {
+    match proto {
+        "HTTP" | "SSH" | "TELNET" => &["ID", "Protocol", "Msg", "Handler", "DateTime"],
+        "TCP" => &[
+            "DateTime",
+            "SourceIp",
+            "Protocol",
+            "ID",
+            "Msg",
+            "Handler",
+            "Description",
+            "Command",
+            "CommandRaw",
+            "CommandOutput",
+            "Status",
+            "User",
+            "Password",
+        ],
+        _ => &[],
     }
-    Ok(())
 }
 
-fn build_frame(acc: ProtoAcc) -> Result<DataFrame> {
-    let cols = acc.cols;
-    let mut columns: Vec<Column> = Vec::with_capacity(cols.len());
-    let mut height = 0usize;
-    for (c, buf) in cols.iter().zip(acc.bufs.into_iter()) {
-        match buf {
-            CBuf::Str(v) => {
-                height = v.len();
-                let refs: Vec<&str> = v.iter().map(|s| s.as_str()).collect();
-                columns.push(Column::new(c.to_string().into(), &refs[..]));
-            }
-            CBuf::Cat(b) => {
-                columns.push(Column::from(b.finish().into_series()));
-            }
-        }
-    }
-    Ok(DataFrame::new(height, columns)?)
-}
-
-/// Charge tous les fichiers et retourne les 4 frames protocole dédupliquées.
+/// Charge tous les fichiers en lazy (streaming) et retourne les 4 flux protocole
+/// dédupliqués, sans jamais matérialiser une grosse frame en RAM.
 pub fn load_all(filelist: &[String]) -> Result<Fluxes> {
-    let mut accs: [ProtoAcc; 4] = [
-        make_acc(COLSSH, "SSH"),
-        make_acc(COLHTTP, "HTTP"),
-        make_acc(COLTCP, "TCP"),
-        make_acc(COLTELL, "TELNET"),
-    ];
+    let mut per_file: Vec<NamedLazy> = Vec::with_capacity(filelist.len());
     for path in filelist {
-        eprintln!("load: {}", path);
-        accumulate(path, &mut accs)?;
+        eprintln!("scan: {}", path);
+        let base = scan_base(path)?;
+        // La présence de CommandRaw est stable sur tout le fichier.
+        let has_cmdraw = base.clone().limit(0).collect()?.column("CommandRaw").is_ok();
+        per_file.push(NamedLazy {
+            ssh: protocol_select(base.clone(), "SSH", COLSSH, has_cmdraw),
+            http: protocol_select(base.clone(), "HTTP", COLHTTP, has_cmdraw),
+            tcp: protocol_select(base.clone(), "TCP", COLTCP, has_cmdraw),
+            tel: protocol_select(base, "TELNET", COLTELL, has_cmdraw),
+        });
     }
-    let [sa, ha, ta, te] = accs;
-    let ssh = build_frame(sa)?;
-    let http = build_frame(ha)?;
-    let tcp = build_frame(ta)?;
-    let tel = build_frame(te)?;
-    eprintln!(
-        "lignes brutes (avant dédup): ssh={} http={} tcp={} tel={}",
-        ssh.height(),
-        http.height(),
-        tcp.height(),
-        tel.height()
-    );
 
-    let de_dup = |df: DataFrame, subset: &[&str], tag: &str| -> Result<DataFrame> {
+    let args = UnionArgs {
+        rechunk: false,
+        parallel: false,
+        ..Default::default()
+    };
+    let concatp = |v: Vec<LazyFrame>| -> Result<LazyFrame> {
+        if v.is_empty() {
+            // aucune ligne -> frame vide au schéma voulu (ne devrait pas arriver).
+            anyhow::bail!("aucune frame à concaténer");
+        }
+        Ok(concat(&v, args.clone())?)
+    };
+    let dedup = |lf: LazyFrame, proto: &str| -> Result<LazyFrame> {
+        let subset = dedup_subset(proto);
         let t0 = std::time::Instant::now();
-        let out = df
-            .lazy()
+        let out = lf
             .unique(
                 Some(by_name(subset.iter().map(|c| *c), true, false)),
                 UniqueKeepStrategy::First,
-            )
-            .collect()?;
-        eprintln!("  dédup {} : {} lignes en {:?}", tag, out.height(), t0.elapsed());
+            );
+        // on ne collecte pas ici : la dédup reste lazy (appliquée par chaque consommateur).
+        eprintln!(
+            "  construit flux {} (dédup lazy) en {:?}",
+            proto,
+            t0.elapsed()
+        );
         Ok(out)
     };
 
-    let ssh = de_dup(ssh, &["ID", "Protocol", "Msg", "Handler", "DateTime"], "ssh")?.lazy();
-    let http = de_dup(http, &["ID", "Protocol", "Msg", "Handler", "DateTime"], "http")?.lazy();
-    let tcp = de_dup(
-        tcp,
-        &[
-            "DateTime", "SourceIp", "Protocol", "ID", "Msg", "Handler", "Description",
-            "Command", "CommandRaw", "CommandOutput", "Status", "User", "Password",
-        ],
-        "tcp",
-    )?
-    .lazy();
-    let tel = de_dup(tel, &["ID", "Protocol", "Msg", "Handler", "DateTime"], "tel")?.lazy();
+    let ss = concatp(per_file.iter().map(|n| n.ssh.clone()).collect())?;
+    let hh = concatp(per_file.iter().map(|n| n.http.clone()).collect())?;
+    let tt = concatp(per_file.iter().map(|n| n.tcp.clone()).collect())?;
+    let ee = concatp(per_file.iter().map(|n| n.tel.clone()).collect())?;
+
+    let ssh = dedup(ss, "SSH")?;
+    let http = dedup(hh, "HTTP")?;
+    let tcp = dedup(tt, "TCP")?;
+    let tel = dedup(ee, "TELNET")?;
 
     Ok(Fluxes { ssh, http, tcp, tel })
 }
 
-/// Les 4 frames protocole dédupliquées.
+/// Les 4 frames protocole dédupliquées (lazy, streaming depuis le disque).
 pub struct Fluxes {
     pub ssh: LazyFrame,
     pub http: LazyFrame,
     pub tcp: LazyFrame,
     pub tel: LazyFrame,
+}
+
+struct NamedLazy {
+    ssh: LazyFrame,
+    http: LazyFrame,
+    tcp: LazyFrame,
+    tel: LazyFrame,
 }

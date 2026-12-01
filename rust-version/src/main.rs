@@ -36,9 +36,18 @@ fn main() -> Result<()> {
         write_parquet(&d, "json/flux_ssh.parquet")?;
     }
     {
-        let d = flux_http.clone().collect()?;
-        eprintln!("flux_http lignes={}", d.height());
-        write_parquet(&d, "json/flux_http.parquet")?;
+        // Comptage via streaming (petit), puis export parquet en streaming sink
+        // : on ne matérialise jamais la frame HTTP complète en RAM.
+        let n = flux_http
+            .clone()
+            .select([col("DateTime").count().alias("n")])
+            .collect()?
+            .column("n")?
+            .u32()?
+            .get(0)
+            .unwrap_or(0);
+        eprintln!("flux_http lignes={}", n);
+        sink_parquet(flux_http.clone(), "json/flux_http.parquet")?;
     }
     {
         let d = flux_tcp.clone().collect()?;
@@ -138,6 +147,17 @@ fn write_parquet(df: &DataFrame, path: &str) -> Result<()> {
     }
     let mut f = std::fs::File::create(path)?;
     ParquetWriter::new(&mut f).finish(&mut d)?;
+    Ok(())
+}
+
+/// Export parquet d'un flux lazy via le moteur streaming (pas de matérialisation
+/// complète en RAM), comme nushell.
+fn sink_parquet(lf: LazyFrame, path: &str) -> anyhow::Result<()> {
+    let dest = SinkDestination::File {
+        target: SinkTarget::Path(PlRefPath::new(path.to_string())),
+    };
+    let lf = lf.sink(dest, FileWriteFormat::Parquet(Arc::new(ParquetWriteOptions::default())), UnifiedSinkArgs::default())?;
+    lf.collect_with_engine(Engine::Streaming)?;
     Ok(())
 }
 
