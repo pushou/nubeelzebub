@@ -253,23 +253,19 @@ pub fn multi_protocol(flux: &Fluxes) -> Result<()> {
     let ssh = ipcount(&flux.ssh, None)?;
     let http = ipcount(&flux.http, None)?;
     let tel = ipcount(&flux.tel, None)?;
-    let tcp_df = flux
-        .tcp
-        .clone()
-        .filter(col("SourceIp").neq(lit("")))
-        .select([col("SourceIp")])
-        .collect()?;
+    // nombre d'événements TCP par IP (map dédupliquée).
+    let tcp = ipcount(&flux.tcp, Some("SourceIp"))?;
 
-    let tc = tcp_df.column("SourceIp")?;
+    // On itère sur les IP uniques vues sur les honeynets TCP : une ligne par IP,
+    // pas par événement (sinon duplication des lignes en sortie).
+    let mut ips: Vec<&String> = tcp.keys().collect();
+    ips.sort();
     let mut rows: Vec<(String, i64, i64, i64, i64, i64, String)> = Vec::new();
-    for i in 0..tc.len() {
-        let ip = cstr(tc, i);
-        if ip.is_empty() {
-            continue;
-        }
-        let s = *ssh.get(&ip).unwrap_or(&0);
-        let h = *http.get(&ip).unwrap_or(&0);
-        let t = *tel.get(&ip).unwrap_or(&0);
+    for ip in ips {
+        let tcpn = *tcp.get(ip).unwrap_or(&0);
+        let s = *ssh.get(ip).unwrap_or(&0);
+        let h = *http.get(ip).unwrap_or(&0);
+        let t = *tel.get(ip).unwrap_or(&0);
         // nproto = nombre de protocoles où l'IP a > 0 événements
         let mut nproto = 0;
         if s > 0 {
@@ -278,7 +274,6 @@ pub fn multi_protocol(flux: &Fluxes) -> Result<()> {
         if h > 0 {
             nproto += 1;
         }
-        let tcpn = ipcount_count(&ip, &tcp_df);
         if tcpn > 0 {
             nproto += 1;
         }
@@ -292,7 +287,7 @@ pub fn multi_protocol(flux: &Fluxes) -> Result<()> {
         } else {
             "MEDIUM — honeynets TCP only".to_string()
         };
-        rows.push((ip, tcpn, s, h, t, nproto, risk));
+        rows.push((ip.clone(), tcpn, s, h, t, nproto, risk));
     }
     rows.sort_by(|a, b| (b.5, b.1).cmp(&(a.5, a.1)));
     if rows.len() > 15 {
@@ -343,17 +338,6 @@ pub fn multi_protocol(flux: &Fluxes) -> Result<()> {
         ],
     )?;
     write_csv(&hn, "json/rpt_tcp_ip_honeynets.csv")
-}
-
-fn ipcount_count(ip: &str, tcp_df: &DataFrame) -> i64 {
-    let c = tcp_df.column("SourceIp").unwrap();
-    let mut n = 0;
-    for i in 0..c.len() {
-        if cstr(c, i) == ip {
-            n += 1;
-        }
-    }
-    n
 }
 
 /// δ) TOP 10 IPs attaquants (SSH).
