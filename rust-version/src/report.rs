@@ -125,7 +125,29 @@ pub fn summary_counts(flux: &Fluxes) -> Result<()> {
 }
 
 /// α) Payloads TCP les plus fréquents (Command != "", top).
+/// On assainit chaque payload avant écriture : les caractères de contrôle
+/// (\0, ESC, CR/LF, onglets) et les espaces multiples cassent les bordures de
+/// la table nushell ("léger décalage").
 pub fn tcp_payloads(flux: &Fluxes, limit: usize) -> Result<()> {
+    fn clean(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut prev_ws = false;
+        for c in s.chars() {
+            if c.is_control() {
+                continue;
+            }
+            if c.is_whitespace() {
+                if !prev_ws {
+                    out.push(' ');
+                }
+                prev_ws = true;
+                continue;
+            }
+            prev_ws = false;
+            out.push(c);
+        }
+        out.trim().to_string()
+    }
     let lf = flux
         .tcp
         .clone()
@@ -142,7 +164,22 @@ pub fn tcp_payloads(flux: &Fluxes, limit: usize) -> Result<()> {
     if v.height() > limit {
         v = v.slice(0, limit);
     }
-    write_csv(&vc(&v, "Command", "count"), "json/rpt_tcp_payloads.csv")
+    let cmd = v.column("Command")?;
+    let cnt = v.column("count")?;
+    let mut vals: Vec<String> = Vec::with_capacity(v.height());
+    let mut counts: Vec<i64> = Vec::with_capacity(v.height());
+    for i in 0..v.height() {
+        vals.push(clean(&cstr(cmd, i)));
+        counts.push(cint(cnt, i));
+    }
+    let out = DataFrame::new(
+        v.height(),
+        vec![
+            Column::new("Command".into(), vals),
+            Column::new("count".into(), counts),
+        ],
+    )?;
+    write_csv(&out, "json/rpt_tcp_payloads.csv")
 }
 
 /// β) MongoDB wire-protocol : décodage CommandRaw.
