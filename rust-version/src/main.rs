@@ -7,6 +7,7 @@ mod decode;
 mod litellm;
 mod load;
 mod mappings;
+mod nuview;
 
 use anyhow::Result;
 use polars::prelude::*;
@@ -181,5 +182,5 @@ fn write_parquet_tcp(df: &DataFrame, path: &str) -> Result<()> {
 }
 
 fn print_df(df: &DataFrame) {
-    eprintln!("{:?}", df);
+    eprintln!("{}", crate::nuview::nu_table(df));
 }
