@@ -215,28 +215,31 @@ pub fn load_all(filelist: &[String]) -> Result<Fluxes> {
         tel.height()
     );
 
-    let de_dup = |df: DataFrame, subset: &[&str]| -> Result<DataFrame> {
-        Ok(df
-            .clone()
+    let de_dup = |df: DataFrame, subset: &[&str], tag: &str| -> Result<DataFrame> {
+        let t0 = std::time::Instant::now();
+        let out = df
             .lazy()
             .unique(
                 Some(by_name(subset.iter().map(|c| *c), true, false)),
                 UniqueKeepStrategy::First,
             )
-            .collect()?)
+            .collect()?;
+        eprintln!("  dédup {} : {} lignes en {:?}", tag, out.height(), t0.elapsed());
+        Ok(out)
     };
 
-    let ssh = de_dup(ssh, &["ID", "Protocol", "Msg", "Handler", "DateTime"])?.lazy();
-    let http = de_dup(http, &["ID", "Protocol", "Msg", "Handler", "DateTime"])?.lazy();
+    let ssh = de_dup(ssh, &["ID", "Protocol", "Msg", "Handler", "DateTime"], "ssh")?.lazy();
+    let http = de_dup(http, &["ID", "Protocol", "Msg", "Handler", "DateTime"], "http")?.lazy();
     let tcp = de_dup(
         tcp,
         &[
             "DateTime", "SourceIp", "Protocol", "ID", "Msg", "Handler", "Description",
             "Command", "CommandRaw", "CommandOutput", "Status", "User", "Password",
         ],
+        "tcp",
     )?
     .lazy();
-    let tel = de_dup(tel, &["ID", "Protocol", "Msg", "Handler", "DateTime"])?.lazy();
+    let tel = de_dup(tel, &["ID", "Protocol", "Msg", "Handler", "DateTime"], "tel")?.lazy();
 
     Ok(Fluxes { ssh, http, tcp, tel })
 }
