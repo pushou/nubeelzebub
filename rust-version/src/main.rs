@@ -1,0 +1,123 @@
+// Point d'entrée — portage Rust/polars de main-beelzebub-ai-enhanced.nu.
+// Phase 1 : chargement + dédup + exports parquet des 4 flux, puis les
+// agrégations honeypot_stats / tcp_stats / liteLLM / attaques par honeypot.
+
+mod aggr;
+mod decode;
+mod litellm;
+mod load;
+mod mappings;
+
+use anyhow::Result;
+use polars::prelude::*;
+
+use crate::aggr::{honeypot_stats, tcp_attackers, tcp_phases, tcp_stats};
+use crate::load::{filelist, load_all};
+
+fn main() -> Result<()> {
+    let logdir = std::env::args().nth(1).unwrap_or_else(|| "log".to_string());
+    let files = filelist(&logdir)?;
+    eprintln!("{} fichiers de log dans {}", files.len(), logdir);
+
+    let fluxes = load_all(&files)?;
+    let flux_ssh = fluxes.ssh.clone();
+    let flux_http = fluxes.http.clone();
+    let flux_tcp = fluxes.tcp.clone();
+    let flux_tel = fluxes.tel.clone();
+
+    // ── Export parquet des 4 flux (écrit+libère chaque flux immédiatement,
+    //    encodage base64 Command/CommandOutput pour TCP afin d'éviter le crash
+    //    papergrid à la relecture).
+    std::fs::create_dir_all("json")?;
+    {
+        let d = flux_ssh.clone().collect()?;
+        eprintln!("flux_ssh lignes={}", d.height());
+        write_parquet(&d, "json/flux_ssh.parquet")?;
+    }
+    {
+        let d = flux_http.clone().collect()?;
+        eprintln!("flux_http lignes={}", d.height());
+        write_parquet(&d, "json/flux_http.parquet")?;
+    }
+    {
+        let d = flux_tcp.clone().collect()?;
+        eprintln!("flux_tcp lignes={}", d.height());
+        write_parquet_tcp(&d, "json/flux_tcp.parquet")?;
+    }
+    {
+        let d = flux_tel.clone().collect()?;
+        eprintln!("flux_telnet lignes={}", d.height());
+        write_parquet(&d, "json/flux_telnet.parquet")?;
+    }
+    eprintln!("parquet flux écrits");
+
+    // ── honeypot_stats
+    let hp = honeypot_stats(&fluxes)?;
+    eprintln!("honeypot_stats: {} types", hp.len());
+    for s in &hp {
+        eprintln!("  {} | {} | {} | events={} | ips={}",
+            s.honeypot, s.protocol, s.port, s.events, s.unique_ips);
+    }
+
+    // ── tcp_stats / tcp_phases / tcp_attackers
+    let ts = tcp_stats(&flux_tcp)?;
+    eprintln!("tcp_stats: {} honeynets", ts.len());
+    for s in &ts {
+        eprintln!("  {} | {} | events={} sessions={} ips={} phases={}",
+            s.honeypot, s.port, s.events, s.sessions, s.unique_ips, s.phases);
+    }
+    let phases = tcp_phases(&flux_tcp)?;
+    eprintln!("tcp_phases:");
+    print_df(&phases);
+    let attackers = tcp_attackers(&flux_tcp, 15)?;
+    eprintln!("tcp_attackers top15:");
+    print_df(&attackers);
+
+    // ── LiteLLM
+    let ll = litellm::litellm_analysis(&flux_http)?;
+    eprintln!(
+        "litellm: key_attempts={} attack_ips={} first={} last={}",
+        ll.key_attempts, ll.attack_ips, ll.first_seen, ll.last_seen
+    );
+
+    Ok(())
+}
+
+fn write_parquet(df: &DataFrame, path: &str) -> Result<()> {
+    let mut f = std::fs::File::create(path)?;
+    let mut d = df.clone();
+    ParquetWriter::new(&mut f).finish(&mut d)?;
+    Ok(())
+}
+
+/// Écrit le parquet TCP en encodant base64 les colonnes binaires
+/// Command/CommandOutput (réversible, évite le bug de rendu papergrid).
+fn write_parquet_tcp(df: &DataFrame, path: &str) -> Result<()> {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    let mut out = df.clone();
+    for c in ["Command", "CommandOutput"] {
+        if let Ok(s) = out.column(c) {
+            let b64: Vec<String> =
+                s.str()
+                    .map(|cs| {
+                        let mut v = Vec::with_capacity(cs.len());
+                        for i in 0..cs.len() {
+                            v.push(
+                                cs.get(i)
+                                    .map(|x| STANDARD.encode(x))
+                                    .unwrap_or_default(),
+                            );
+                        }
+                        v
+                    })
+                    .unwrap_or_default();
+            out.with_column(Column::new(c.into(), b64))?;
+        }
+    }
+    write_parquet(&out, path)
+}
+
+fn print_df(df: &DataFrame) {
+    eprintln!("{:?}", df);
+}
