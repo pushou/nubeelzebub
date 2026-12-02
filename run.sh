@@ -5,6 +5,7 @@
 #   LOGDIR=/path ./run.sh
 #   BUILD=0 ./run.sh    # ne pas reconstruire (binaire déjà à jour)
 #   LATEST=1 ./run.sh   # analyser UNIQUEMENT le fichier de log le plus récent
+#   ./run.sh --latest   # idem, en argument de ligne de commande
 
 set -euo pipefail
 
@@ -16,6 +17,15 @@ LOGDIR="${LOGDIR:-$ROOT/log}"
 BUILD="${BUILD:-1}"
 LATEST="${LATEST:-0}"
 BIN="${BIN:-$ROOT/rust-version/target/release/beelzebub_rust}"
+
+# Arguments de ligne de commande : --latest force LATEST=1.
+for a in "$@"; do
+    if [[ "$a" == "--latest" ]]; then
+        LATEST=1
+    else
+        LOGDIR="$a"
+    fi
+done
 
 # Options passées au binaire.
 ARGS=""

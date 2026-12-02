@@ -38,10 +38,11 @@ honeypot (~2 Go) avec une contrainte mémoire stricte (< 6–7 Go).
 LOGDIR=/path ./run.sh
 BUILD=0 ./run.sh    # ne pas reconstruire (binaire déjà à jour)
 LATEST=1 ./run.sh   # analyser UNIQUEMENT le fichier de log le plus récent
+./run.sh --latest   # idem, en argument de ligne de commande
 ```
 
-Le binaire supporte l'argument `--latest` (fichier de log le plus récent
-uniquement) ; `run.sh` l'expose via `LATEST=1`.
+Le binaire et `run.sh` supportent `--latest` (fichier de log le plus récent
+uniquement) ; `run.sh` l'expose aussi via `LATEST=1`.
 
 Le script : build release de `rust-version/` → exécution du binaire →
 `nu view.nu` (résumés) → `nu rapport.nu` (rapport complet).
