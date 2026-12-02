@@ -20,11 +20,26 @@ use mimalloc::MiMalloc;
 static GLOBAL: MiMalloc = MiMalloc;
 
 use crate::aggr::{honeypot_stats, tcp_attackers, tcp_phases, tcp_stats, HoneypotStat, TcpStat};
-use crate::load::{filelist, load_all};
+use crate::load::{filelist, filelist_latest, load_all};
 
 fn main() -> Result<()> {
-    let logdir = std::env::args().nth(1).unwrap_or_else(|| "log".to_string());
-    let files = filelist(&logdir)?;
+    // Arguments : [logdir] [--latest]
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut logdir = "log".to_string();
+    let mut latest = false;
+    for a in &args {
+        if a == "--latest" {
+            latest = true;
+        } else {
+            logdir = a.clone();
+        }
+    }
+    let files = if latest {
+        eprintln!("--latest : lecture du fichier de log le plus récent uniquement");
+        filelist_latest(&logdir)?
+    } else {
+        filelist(&logdir)?
+    };
     eprintln!("{} fichiers de log dans {}", files.len(), logdir);
 
     let fluxes = load_all(&files)?;

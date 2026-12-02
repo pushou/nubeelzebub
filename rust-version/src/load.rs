@@ -64,6 +64,20 @@ pub fn filelist(dir: &str) -> Result<Vec<String>> {
     Ok(names)
 }
 
+/// Uniquement le fichier de log le plus récent (par date de modification).
+pub fn filelist_latest(dir: &str) -> Result<Vec<String>> {
+    let all = filelist(dir)?;
+    let mut best: Option<(String, std::time::SystemTime)> = None;
+    for f in &all {
+        if let Ok(m) = std::fs::metadata(f).and_then(|m| m.modified()) {
+            if best.as_ref().map_or(true, |(_, b)| m > *b) {
+                best = Some((f.clone(), m));
+            }
+        }
+    }
+    Ok(best.map(|(f, _)| vec![f]).unwrap_or_default())
+}
+
 /// Schéma (tout Utf8) du parquet HTTP : identique aux colonnes COLHTTP.
 fn http_schema() -> Schema {
     Schema::from_iter(

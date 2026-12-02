@@ -4,6 +4,7 @@
 #   ./run.sh            # logs par défaut ./log, sortie dans ./json
 #   LOGDIR=/path ./run.sh
 #   BUILD=0 ./run.sh    # ne pas reconstruire (binaire déjà à jour)
+#   LATEST=1 ./run.sh   # analyser UNIQUEMENT le fichier de log le plus récent
 
 set -euo pipefail
 
@@ -13,7 +14,15 @@ cd "$ROOT"
 
 LOGDIR="${LOGDIR:-$ROOT/log}"
 BUILD="${BUILD:-1}"
+LATEST="${LATEST:-0}"
 BIN="${BIN:-$ROOT/rust-version/target/release/beelzebub_rust}"
+
+# Options passées au binaire.
+ARGS=""
+if [[ "$LATEST" == "1" ]]; then
+    ARGS="--latest"
+    echo "▶ mode --latest : lecture du fichier de log le plus récent uniquement"
+fi
 
 # Construit la release si demandé ou si le binaire manque.
 if [[ "$BUILD" != "0" ]]; then
@@ -27,7 +36,7 @@ fi
 echo "▶ logs : $LOGDIR"
 echo "▶ exécution du pipeline…"
 
-/usr/bin/time -v "$BIN" "$LOGDIR"
+/usr/bin/time -v "$BIN" "$LOGDIR" $ARGS
 
 # Affichage des résumés : le Rust a écrit les CSV (json/summary_*.csv),
 # nushell les lit et les affiche en tables native (petits résumés, pas la

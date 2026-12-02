@@ -37,7 +37,11 @@ honeypot (~2 Go) avec une contrainte mémoire stricte (< 6–7 Go).
 ./run.sh            # logs ./log → parquets + résumés CSV dans ./json
 LOGDIR=/path ./run.sh
 BUILD=0 ./run.sh    # ne pas reconstruire (binaire déjà à jour)
+LATEST=1 ./run.sh   # analyser UNIQUEMENT le fichier de log le plus récent
 ```
+
+Le binaire supporte l'argument `--latest` (fichier de log le plus récent
+uniquement) ; `run.sh` l'expose via `LATEST=1`.
 
 Le script : build release de `rust-version/` → exécution du binaire →
 `nu view.nu` (résumés) → `nu rapport.nu` (rapport complet).
