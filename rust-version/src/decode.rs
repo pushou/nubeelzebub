@@ -106,6 +106,21 @@ pub fn decode_command(cmd_str: &str) -> MongoDecoded {
     }
 }
 
+/// Remplace tout caractère non imprimable ASCII (contrôles, U+FFFD, etc.)
+/// par '?' pour éviter les panics papergrid et les JSON corrompus.
+/// Équivalent de sanitize-printable de decode_b64.nu.
+pub fn sanitize_printable(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_graphic() || c == '\n' || c == '\t' {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect()
+}
+
 /// Décode base64 avec la logique de decode_b64.nu, retourne soit la chaîne
 /// décodée si elle est à forte teneur en caractères imprimables, soit l'originale.
 pub fn decode_b64_value(cmd: &str) -> String {
@@ -125,7 +140,7 @@ pub fn decode_b64_value(cmd: &str) -> String {
         };
         // décodage base64 → bytes latins1
         if let Ok(bytes) = STANDARD.decode(padded.as_bytes()) {
-            let decoded = String::from_utf8_lossy(&bytes).into_owned();
+            let decoded = sanitize_printable(&String::from_utf8_lossy(&bytes));
             let printable = decoded
                 .chars()
                 .filter(|c| c.is_ascii_graphic() || *c == '\n' || *c == '\t')
@@ -166,7 +181,7 @@ pub fn decode_b64_value(cmd: &str) -> String {
                     _ => b64_str.to_string(),
                 };
                 if let Ok(bytes) = STANDARD.decode(e_padded.as_bytes()) {
-                    let decoded = String::from_utf8_lossy(&bytes).into_owned();
+                    let decoded = sanitize_printable(&String::from_utf8_lossy(&bytes));
                     let printable = decoded
                         .chars()
                         .filter(|c| c.is_ascii_graphic() || *c == '\n' || *c == '\t')

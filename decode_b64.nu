@@ -1,3 +1,9 @@
+export def sanitize-printable []: string -> string {
+    # Remplace tout caractère non imprimable ASCII (contrôles, U+FFFD, etc.)
+    # par '?' pour éviter les panics papergrid et les JSON corrompus.
+    $in | str replace --all --regex '[^\x20-\x7E\n\t]' '?'
+}
+
 export def decode-b64 [] {
     $in | each { |row|
         let cmd = $row.Command
@@ -11,13 +17,13 @@ export def decode-b64 [] {
             let padded = (if $mod == 2 { $cmd + "==" } else if $mod == 3 { $cmd + "=" } else { $cmd })
 
             let decoded = (try {
-                $padded | decode base64 | decode iso-8859-1 | into string
+                $padded | decode base64 | decode iso-8859-1 | into string | sanitize-printable
             } catch {
                 null
             })
 
             if $decoded != null {
-                let printable = ($decoded | str replace --all --regex '[^[:print:]\n\t]' '' | str length)
+                let printable = ($decoded | str replace --all --regex '[^\x20-\x7E\n\t]' '' | str length)
                 let total = ($decoded | str length)
                 let ratio = if $total > 0 { ($printable | into float) / ($total | into float) } else { 0.0 }
 
@@ -45,13 +51,13 @@ export def decode-b64 [] {
                         let e_padded = (if $e_mod == 2 { $b64_str + "==" } else if $e_mod == 3 { $b64_str + "=" } else { $b64_str })
 
                         let e_decoded = (try {
-                            $e_padded | decode base64 | decode iso-8859-1 | into string
+                            $e_padded | decode base64 | decode iso-8859-1 | into string | sanitize-printable
                         } catch {
                             null
                         })
 
                         if $e_decoded != null {
-                            let e_printable = ($e_decoded | str replace --all --regex '[^[:print:]\n\t]' '' | str length)
+                            let e_printable = ($e_decoded | str replace --all --regex '[^\x20-\x7E\n\t]' '' | str length)
                             let e_total = ($e_decoded | str length)
                             let e_ratio = if $e_total > 0 { ($e_printable | into float) / ($e_total | into float) } else { 0.0 }
 
