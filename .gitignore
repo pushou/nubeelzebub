@@ -28,3 +28,7 @@ __pycache__/
 # Divers
 old/
 scratch/
+
+# Configs locales d'agent (hors skills)
+.qwen/settings.json
+.qwen/skill-curator.json
