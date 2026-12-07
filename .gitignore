@@ -1,10 +1,30 @@
-.json
-log
+# Logs Beelzebub (entrées) et sorties du pipeline
+log/
+json/
 *.gz
-copy.sh
-json
-*.json
-old/
 
-/scratch/
+# Données volumineuses / résultats d'analyse (ne pas versionner)
+*.parquet
+plot.png
+umap_plot.png
+umap_results.csv
+payload.bin
+
+# Sorties d'exécution et mesures temporaires
+run_*.txt
+nu_soc_output.txt
+nu_time.txt
+rust-version/time_out.txt
+rust-version/time_err.txt
+
+# Dépendances Node (pnpm)
+node_modules/
+
+# Python / Jupyter
+__pycache__/
+.ipynb_checkpoints/
+*.pyc
+
+# Divers
+old/
 scratch/
